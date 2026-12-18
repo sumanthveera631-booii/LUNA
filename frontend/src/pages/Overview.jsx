@@ -72,12 +72,12 @@ export default function Overview() {
     {
       label: "Total Messages",
       value: stats?.total_messages ?? 0,
-      sub: `Scanned: ${totalProcessed}`,
+      sub: `Gmail scanned: ${totalProcessed}`,
       icon: Layers,
     },
     {
-      label: "Classified",
-      value: totalClassified || stats?.total_messages || 0,
+      label: "Gmail Scan Classified",
+      value: totalClassified,
       sub: `Skipped duplicates: ${totalSkipped}`,
       icon: Sparkles,
     },

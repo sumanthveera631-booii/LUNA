@@ -161,11 +161,12 @@ def extract_email_data(service, gmail_id: str) -> dict:
 
 
 def _get_retention_days() -> int:
-    """Read commercial retention days from luna_settings, defaulting to 90."""
+    """Read commercial retention days from luna_settings row id=1, defaulting to 90."""
     db = _require_supabase()
     res = (
         db.table("luna_settings")
         .select("commercial_retention_days")
+        .eq("id", 1)
         .limit(1)
         .execute()
     )
@@ -681,41 +682,58 @@ def handle_cleanup_restore(message_id: str) -> dict:
 
 
 def get_system_stats() -> dict:
-    """Aggregate category counts, cleanup queue metrics, and scan failures."""
+    """Aggregate category counts and cleanup queue metrics via exact SQL count queries."""
     db = _require_supabase()
-    rows = (
+    total_messages = (
         db.table("messages")
-        .select("category, deletion_status, deletion_scheduled_at")
+        .select("id", count="exact", head=True)
         .execute()
-        .data
-        or []
+        .count
+        or 0
     )
 
-    category_counts = {cat: 0 for cat in PRIMARY_CATEGORIES}
-    pending_deletions = 0
-    scheduled_cleanups = 0
-    trashed_count = 0
+    category_counts = {}
+    for cat in PRIMARY_CATEGORIES:
+        category_counts[cat] = (
+            db.table("messages")
+            .select("id", count="exact", head=True)
+            .eq("category", cat)
+            .execute()
+            .count
+            or 0
+        )
 
-    for row in rows:
-        cat = row.get("category")
-        if cat in category_counts:
-            category_counts[cat] += 1
-        elif cat:
-            category_counts[cat] = category_counts.get(cat, 0) + 1
-
-        status = row.get("deletion_status")
-        if status == "PENDING_REVIEW":
-            pending_deletions += 1
-            if row.get("deletion_scheduled_at"):
-                scheduled_cleanups += 1
-        elif status == "TRASHED":
-            trashed_count += 1
+    pending_deletions = (
+        db.table("messages")
+        .select("id", count="exact", head=True)
+        .eq("deletion_status", "PENDING_REVIEW")
+        .execute()
+        .count
+        or 0
+    )
+    scheduled_cleanups = (
+        db.table("messages")
+        .select("id", count="exact", head=True)
+        .eq("deletion_status", "PENDING_REVIEW")
+        .not_.is_("deletion_scheduled_at", "null")
+        .execute()
+        .count
+        or 0
+    )
+    trashed_count = (
+        db.table("messages")
+        .select("id", count="exact", head=True)
+        .eq("deletion_status", "TRASHED")
+        .execute()
+        .count
+        or 0
+    )
 
     latest_scan = get_latest_scan_status()
     scan_failures = latest_scan.get("total_failed", 0) if latest_scan else 0
 
     return {
-        "total_messages": len(rows),
+        "total_messages": total_messages,
         "category_counts": category_counts,
         "pending_deletions": pending_deletions,
         "scheduled_cleanups": scheduled_cleanups,

@@ -3,11 +3,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.agent.chat_assistant import answer_user_question
+from app.config import CORS_ORIGINS, LUNA_API_SECRET
 from app.connectors.gmail_client import (
     get_connected_gmail_profile,
     get_latest_scan_status,
@@ -47,11 +49,28 @@ app = FastAPI(title="LUNA API", version="0.5.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def verify_api_secret(request: Request, call_next):
+    """Enforce X-LUNA-API-KEY on /api/* endpoints when LUNA_API_SECRET is configured."""
+    if (
+        LUNA_API_SECRET
+        and request.method != "OPTIONS"
+        and request.url.path.startswith("/api/")
+    ):
+        provided = request.headers.get("X-LUNA-API-KEY", "")
+        if provided != LUNA_API_SECRET:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or missing X-LUNA-API-KEY header."},
+            )
+    return await call_next(request)
 
 
 class CleanupDecisionRequest(BaseModel):

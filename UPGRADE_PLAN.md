@@ -50,11 +50,11 @@
 
 ### Phase 5: New Differentiating Features *(All Fully Working, No Mockups)*
 - **Git Checkpoint:** Commit & tag `checkpoint-phase-5`.
-- **Changes (Zero DB Schema Changes Required — uses existing `messages`, `reminders`, `audit_logs`, `luna_settings`):**
+- **Changes:**
   1. **Executive Daily AI Briefing (`backend/app/agent/briefing.py` + `GET /api/briefing/daily` + Overview widget):** Generates an on-demand or cached daily briefing summarizing unread/high-priority `IMPORTANT` items, due `reminders`, pending `approval_queue` items, and Day 85+ cleanup warnings via `ai_router.py`, complete with direct message citations.
-  2. **Interactive Tasks & Reminders Hub (`/tasks` route or dedicated Overview + Inbox Actions):** Manage `reminders` (`ACTIVE`, `SENT`, `COMPLETED`), one-click **Snooze (+4h / +24h)**, **Mark Done**, and jump straight to the source Gmail/Telegram message.
+  2. **Interactive Tasks & Reminders Hub (`/tasks` route + Overview/Inbox integration):** Manage `reminders` (`ACTIVE`, `SENT`, `COMPLETED`), one-click **Snooze (+4h / +24h)**, **Mark Done**, and jump straight to the source Gmail/Telegram message.
   3. **Sender Intelligence & Override Learning (`GET /api/intelligence/senders` + `classifier.py`):** Aggregates per-sender volume, commercial ratio, and `audit_logs.was_overridden` signals from existing Supabase tables to give users visibility into top senders/noise sources and inject learned sender context into `classify_message()` prompts.
-  4. **Custom Triage Rules (Optional Local/Settings-Backed):** Wait — storing custom rules without altering Supabase schema can use a clean backend JSON config file (`backend/app/agent/custom_rules.json` managed via `GET/POST /api/rules`) OR wait for user approval if a new Supabase table is preferred. We will propose `custom_rules.json` (zero schema change) as default unless DB storage is requested.
+  4. **Custom Triage Rules (Supabase-Backed):** Store user-defined sender/domain/keyword override rules directly in Supabase (`luna_settings` JSON column or dedicated `triage_rules` table—exact SQL migration to be presented for explicit approval before Phase 5 execution).
 
 ---
 

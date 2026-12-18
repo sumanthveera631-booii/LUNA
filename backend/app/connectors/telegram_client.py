@@ -53,12 +53,187 @@ def _get_retention_days() -> int:
     res = (
         db.table("luna_settings")
         .select("commercial_retention_days")
+        .eq("id", 1)
         .limit(1)
         .execute()
     )
     if res.data and res.data[0].get("commercial_retention_days"):
         return int(res.data[0]["commercial_retention_days"])
     return 90
+
+
+def _tg_message_exists(external_id: str) -> bool:
+    db = _require_supabase()
+    existing = (
+        db.table("messages")
+        .select("id")
+        .eq("external_id", external_id)
+        .limit(1)
+        .execute()
+    )
+    return bool(existing.data)
+
+
+def _persist_telegram_triage(
+    normalized: dict,
+    decision: dict,
+    dialog_id: str,
+    is_group: bool,
+    retention_days: int,
+) -> tuple[bool, bool]:
+    """Persist Telegram message, optional reminder/approval_queue, and audit log synchronously."""
+    db = _require_supabase()
+    primary = decision["primary_category"]
+    priority = decision.get("suggested_priority", "LOW")
+    is_commercial = primary == "COMMERCIAL"
+    is_suspicious = primary == "SPAM_SUSPICIOUS"
+    now = datetime.now(timezone.utc)
+    title = normalized["title"]
+    external_id = normalized["external_id"]
+
+    msg_res = (
+        db.table("messages")
+        .insert(
+            {
+                "platform": "telegram",
+                "source": "telegram",
+                "external_id": external_id,
+                "sender_name": title,
+                "sender_handle": dialog_id,
+                "title": title,
+                "snippet": normalized["snippet"],
+                "ai_summary": decision.get("ai_summary", ""),
+                "category": primary,
+                "subcategory": decision.get("subcategory"),
+                "secondary_labels": decision.get("secondary_labels", []),
+                "urgency_score": PRIORITY_TO_URGENCY.get(priority, 2),
+                "priority": priority,
+                "confidence": decision.get("confidence"),
+                "reasoning": decision.get("reasoning", ""),
+                "action_required": bool(decision.get("action_required", False)),
+                "deadline": decision.get("deadline"),
+                "suggested_action": decision.get("suggested_action", ""),
+                "deletion_eligible": is_commercial,
+                "keep_permanent": False,
+                "deletion_status": "PENDING_REVIEW" if is_commercial else "NONE",
+                "deletion_scheduled_at": (
+                    (now + timedelta(days=retention_days)).isoformat()
+                    if is_commercial
+                    else None
+                ),
+                "is_read": False,
+                "received_at": normalized["received_at"],
+                "reminder_stage": 0,
+            }
+        )
+        .execute()
+    )
+    message_id = msg_res.data[0]["id"]
+    queued = False
+    is_important = False
+
+    if primary in {
+        "IMPORTANT",
+        "PERSONAL",
+        "TRANSACTIONS",
+        "NEWSLETTERS",
+        "LOW_PRIORITY",
+    }:
+        if decision.get("action_required"):
+            hours = 4 if priority == "HIGH" else 24
+            db.table("reminders").insert(
+                {
+                    "message_id": message_id,
+                    "remind_at": (now + timedelta(hours=hours)).isoformat(),
+                    "reminder_count": 0,
+                    "status": "ACTIVE",
+                }
+            ).execute()
+        if primary == "IMPORTANT":
+            is_important = True
+    elif is_commercial:
+        proposed_action = "EXIT_GROUP" if is_group else "ARCHIVE_CHAT"
+        db.table("approval_queue").insert(
+            {
+                "platform": "telegram",
+                "target_id": dialog_id,
+                "target_name": title,
+                "proposed_action": proposed_action,
+                "ai_reasoning": decision.get("reasoning", ""),
+                "spam_ratio": decision.get("confidence"),
+                "status": "PENDING",
+            }
+        ).execute()
+        queued = True
+    elif is_suspicious:
+        db.table("approval_queue").insert(
+            {
+                "platform": "telegram",
+                "target_id": dialog_id,
+                "target_name": title,
+                "proposed_action": "REVIEW_SUSPICIOUS",
+                "ai_reasoning": decision.get("reasoning", ""),
+                "spam_ratio": decision.get("confidence"),
+                "status": "PENDING",
+            }
+        ).execute()
+        queued = True
+
+    _log_tg_audit(
+        action_type=f"TG_TRIAGED_{primary}",
+        target_summary=decision.get("ai_summary") or title,
+        reasoning=decision.get("reasoning", ""),
+        message_id=message_id,
+        confidence=decision.get("confidence"),
+        details={
+            "external_id": external_id,
+            "dialog_id": dialog_id,
+            "primary_category": primary,
+            "subcategory": decision.get("subcategory"),
+        },
+    )
+    return queued, is_important
+
+
+def _get_approval_item(approval_id: str) -> dict | None:
+    db = _require_supabase()
+    res = (
+        db.table("approval_queue")
+        .select("*")
+        .eq("id", approval_id)
+        .limit(1)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def _finalize_approval_item(
+    approval_id: str,
+    status: str,
+    action_type: str,
+    item: dict,
+    reasoning: str,
+    was_overridden: bool,
+) -> dict:
+    db = _require_supabase()
+    updated = (
+        db.table("approval_queue")
+        .update({"status": status})
+        .eq("id", approval_id)
+        .execute()
+    )
+    _log_tg_audit(
+        action_type=action_type,
+        target_summary=item.get("target_name", "Telegram dialog"),
+        reasoning=reasoning,
+        was_overridden=was_overridden,
+        details={
+            "approval_id": approval_id,
+            "target_id": item.get("target_id"),
+            "proposed_action": item.get("proposed_action"),
+        },
+    )
+    return updated.data[0] if updated.data else {"id": approval_id, "status": status}
 
 
 def _log_tg_audit(
@@ -91,9 +266,9 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100.")
 
-    db = _require_supabase()
+    _require_supabase()
     client = await get_telegram_client()
-    retention_days = _get_retention_days()
+    retention_days = await asyncio.to_thread(_get_retention_days)
 
     counts = {
         "processed": 0,
@@ -112,14 +287,7 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
             last_msg_id = dialog.message.id if dialog.message else 0
             external_id = f"tg_{dialog.id}_{last_msg_id}"
 
-            existing = (
-                db.table("messages")
-                .select("id")
-                .eq("external_id", external_id)
-                .limit(1)
-                .execute()
-            )
-            if existing.data:
+            if await asyncio.to_thread(_tg_message_exists, external_id):
                 counts["skipped"] += 1
                 continue
 
@@ -159,125 +327,22 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
             }
 
             decision = await asyncio.to_thread(classify_message, normalized)
-            primary = decision["primary_category"]
-            priority = decision.get("suggested_priority", "LOW")
-            is_commercial = primary == "COMMERCIAL"
-            is_suspicious = primary == "SPAM_SUSPICIOUS"
-            now = datetime.now(timezone.utc)
-
-            msg_res = (
-                db.table("messages")
-                .insert(
-                    {
-                        "platform": "telegram",
-                        "source": "telegram",
-                        "external_id": external_id,
-                        "sender_name": title,
-                        "sender_handle": str(dialog.id),
-                        "title": title,
-                        "snippet": normalized["snippet"],
-                        "ai_summary": decision.get("ai_summary", ""),
-                        "category": primary,
-                        "subcategory": decision.get("subcategory"),
-                        "secondary_labels": decision.get("secondary_labels", []),
-                        "urgency_score": PRIORITY_TO_URGENCY.get(priority, 2),
-                        "priority": priority,
-                        "confidence": decision.get("confidence"),
-                        "reasoning": decision.get("reasoning", ""),
-                        "action_required": bool(
-                            decision.get("action_required", False)
-                        ),
-                        "deadline": decision.get("deadline"),
-                        "suggested_action": decision.get("suggested_action", ""),
-                        "deletion_eligible": is_commercial,
-                        "keep_permanent": False,
-                        "deletion_status": (
-                            "PENDING_REVIEW" if is_commercial else "NONE"
-                        ),
-                        "deletion_scheduled_at": (
-                            (now + timedelta(days=retention_days)).isoformat()
-                            if is_commercial
-                            else None
-                        ),
-                        "is_read": False,
-                        "received_at": received_at,
-                        "reminder_stage": 0,
-                    }
-                )
-                .execute()
+            is_group = bool(
+                getattr(dialog, "is_group", False)
+                or getattr(dialog, "is_channel", False)
             )
-            message_id = msg_res.data[0]["id"]
-
-            if primary in {
-                "IMPORTANT",
-                "PERSONAL",
-                "TRANSACTIONS",
-                "NEWSLETTERS",
-                "LOW_PRIORITY",
-            }:
-                if decision.get("action_required"):
-                    hours = 4 if priority == "HIGH" else 24
-                    db.table("reminders").insert(
-                        {
-                            "message_id": message_id,
-                            "remind_at": (
-                                now + timedelta(hours=hours)
-                            ).isoformat(),
-                            "reminder_count": 0,
-                            "status": "ACTIVE",
-                        }
-                    ).execute()
-                if primary == "IMPORTANT":
-                    counts["important"] += 1
-
-            elif is_commercial:
-                is_group = bool(
-                    getattr(dialog, "is_group", False)
-                    or getattr(dialog, "is_channel", False)
-                )
-                proposed_action = (
-                    "EXIT_GROUP" if is_group else "ARCHIVE_CHAT"
-                )
-                db.table("approval_queue").insert(
-                    {
-                        "platform": "telegram",
-                        "target_id": str(dialog.id),
-                        "target_name": title,
-                        "proposed_action": proposed_action,
-                        "ai_reasoning": decision.get("reasoning", ""),
-                        "spam_ratio": decision.get("confidence"),
-                        "status": "PENDING",
-                    }
-                ).execute()
-                counts["queued_for_approval"] += 1
-
-            elif is_suspicious:
-                db.table("approval_queue").insert(
-                    {
-                        "platform": "telegram",
-                        "target_id": str(dialog.id),
-                        "target_name": title,
-                        "proposed_action": "REVIEW_SUSPICIOUS",
-                        "ai_reasoning": decision.get("reasoning", ""),
-                        "spam_ratio": decision.get("confidence"),
-                        "status": "PENDING",
-                    }
-                ).execute()
-                counts["queued_for_approval"] += 1
-
-            _log_tg_audit(
-                action_type=f"TG_TRIAGED_{primary}",
-                target_summary=decision.get("ai_summary") or title,
-                reasoning=decision.get("reasoning", ""),
-                message_id=message_id,
-                confidence=decision.get("confidence"),
-                details={
-                    "external_id": external_id,
-                    "dialog_id": str(dialog.id),
-                    "primary_category": primary,
-                    "subcategory": decision.get("subcategory"),
-                },
+            queued, is_important = await asyncio.to_thread(
+                _persist_telegram_triage,
+                normalized,
+                decision,
+                str(dialog.id),
+                is_group,
+                retention_days,
             )
+            if queued:
+                counts["queued_for_approval"] += 1
+            if is_important:
+                counts["important"] += 1
             counts["processed"] += 1
     finally:
         await client.disconnect()
@@ -287,38 +352,20 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
 
 async def execute_approval_decision(approval_id: str, action: str) -> dict:
     """Execute or reject a staged Telegram approval_queue proposal."""
-    db = _require_supabase()
-    res = (
-        db.table("approval_queue")
-        .select("*")
-        .eq("id", approval_id)
-        .limit(1)
-        .execute()
-    )
-    if not res.data:
+    item = await asyncio.to_thread(_get_approval_item, approval_id)
+    if not item:
         raise LookupError(f"Approval item {approval_id} not found.")
 
-    item = res.data[0]
-
     if action == "REJECT":
-        updated = (
-            db.table("approval_queue")
-            .update({"status": "REJECTED"})
-            .eq("id", approval_id)
-            .execute()
+        return await asyncio.to_thread(
+            _finalize_approval_item,
+            approval_id,
+            "REJECTED",
+            "REJECTED_TG_EXIT",
+            item,
+            "User rejected staged Telegram action.",
+            True,
         )
-        _log_tg_audit(
-            action_type="REJECTED_TG_EXIT",
-            target_summary=item.get("target_name", "Telegram dialog"),
-            reasoning="User rejected staged Telegram action.",
-            was_overridden=True,
-            details={
-                "approval_id": approval_id,
-                "target_id": item.get("target_id"),
-                "proposed_action": item.get("proposed_action"),
-            },
-        )
-        return updated.data[0] if updated.data else {"id": approval_id, "status": "REJECTED"}
 
     if action == "APPROVE":
         if item.get("proposed_action") == "EXIT_GROUP":
@@ -328,24 +375,15 @@ async def execute_approval_decision(approval_id: str, action: str) -> dict:
             finally:
                 await client.disconnect()
 
-        updated = (
-            db.table("approval_queue")
-            .update({"status": "APPROVED"})
-            .eq("id", approval_id)
-            .execute()
+        return await asyncio.to_thread(
+            _finalize_approval_item,
+            approval_id,
+            "APPROVED",
+            "APPROVED_TG_EXIT",
+            item,
+            "User explicitly approved Telegram exit/action.",
+            False,
         )
-        _log_tg_audit(
-            action_type="APPROVED_TG_EXIT",
-            target_summary=item.get("target_name", "Telegram dialog"),
-            reasoning="User explicitly approved Telegram exit/action.",
-            was_overridden=False,
-            details={
-                "approval_id": approval_id,
-                "target_id": item.get("target_id"),
-                "proposed_action": item.get("proposed_action"),
-            },
-        )
-        return updated.data[0] if updated.data else {"id": approval_id, "status": "APPROVED"}
 
     raise ValueError(f"Unsupported approval action: {action}")
 

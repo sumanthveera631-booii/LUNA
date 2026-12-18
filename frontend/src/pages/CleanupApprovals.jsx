@@ -266,7 +266,8 @@ export default function CleanupApprovals() {
                           checked={selectedIds.includes(row.id)}
                           onChange={() => toggleSelect(row.id)}
                           aria-label={`Select ${row.title || row.sender_name}`}
-                          className="mt-1 h-4 w-4 accent-[#8B5CF6]"
+                          className="mt-1 h-4 w-4"
+                          style={{ accentColor: "var(--accent)" }}
                         />
                       )}
                       <div>

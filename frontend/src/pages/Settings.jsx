@@ -294,7 +294,8 @@ export default function Settings() {
             type="checkbox"
             checked={autoCleanup}
             onChange={(e) => setAutoCleanup(e.target.checked)}
-            className="h-4 w-4 accent-[#8B5CF6]"
+            className="h-4 w-4"
+            style={{ accentColor: "var(--accent)" }}
           />
         </label>
 
