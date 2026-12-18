@@ -145,14 +145,9 @@ export default function Settings() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-          Settings &amp; Workers
-        </h2>
-        <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-          Configure commercial retention policy, inspect APScheduler jobs, and run manual triggers.
-        </p>
-      </div>
+      <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+        Settings
+      </h2>
 
       {error && (
         <div
@@ -234,7 +229,7 @@ export default function Settings() {
               <span>
                 {accountBusy === "switch-gmail"
                   ? "Authorizing..."
-                  : "Switch / Reconnect Gmail"}
+                  : "Switch Gmail"}
               </span>
             </button>
           </form>
@@ -253,10 +248,8 @@ export default function Settings() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              To sign into a new Telegram account, run{" "}
-              <code className="font-mono-code">python -m app.connectors.telegram_client</code>{" "}
-              once in your terminal.
+            <p className="font-mono-code text-xs" style={{ color: "var(--text-secondary)" }}>
+              Sign in via terminal: python -m app.connectors.telegram_client
             </p>
             <button
               type="button"
@@ -272,7 +265,7 @@ export default function Settings() {
               <span>
                 {accountBusy === "disconnect-tg"
                   ? "Disconnecting..."
-                  : "Disconnect Session"}
+                  : "Disconnect"}
               </span>
             </button>
           </div>
@@ -281,13 +274,13 @@ export default function Settings() {
 
       {/* Commercial Retention Settings */}
       <form onSubmit={handleSave} className="luna-card neu-card space-y-5 rounded-xl p-5">
-        <h3 className="text-highlight inline-block text-sm font-semibold">Commercial Cleanup Policy</h3>
+        <h3 className="text-highlight inline-block text-sm font-semibold">Cleanup Policy</h3>
 
         <label className="flex items-center justify-between gap-4">
           <div>
-            <div className="text-sm font-medium">Enable Automatic 90-Day Cleanup</div>
+            <div className="text-sm font-medium">Auto-cleanup</div>
             <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              Moves unapproved eligible commercial emails to Gmail Trash after retention window.
+              Moves unapproved commercial emails to Gmail Trash after retention
             </div>
           </div>
           <input
@@ -305,7 +298,7 @@ export default function Settings() {
             className="block text-xs font-medium uppercase tracking-wider"
             style={{ color: "var(--text-secondary)" }}
           >
-            Commercial Retention Days
+            Retention (Days)
           </label>
           <input
             id="retention-days"
@@ -334,7 +327,7 @@ export default function Settings() {
 
       {/* Manual Triggers */}
       <section className="luna-card neu-card space-y-4 rounded-xl p-5">
-        <h3 className="text-highlight inline-block text-sm font-semibold">Manual Triggers</h3>
+        <h3 className="text-highlight inline-block text-sm font-semibold">Manual Runs</h3>
         <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
@@ -388,7 +381,7 @@ export default function Settings() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Server className="h-4 w-4" style={{ color: "var(--accent)" }} />
-            <h3 className="text-highlight inline-block text-sm font-semibold">APScheduler Background Jobs</h3>
+            <h3 className="text-highlight inline-block text-sm font-semibold">Background Jobs</h3>
           </div>
           <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
             Telegram: {scheduler?.telegram_polling || "checking"}
@@ -398,7 +391,7 @@ export default function Settings() {
         <div className="neu-inset space-y-1 rounded-lg p-2">
           {(scheduler?.jobs || []).length === 0 ? (
             <div className="p-4 text-xs" style={{ color: "var(--text-secondary)" }}>
-              No scheduled jobs reported by backend.
+              No active jobs.
             </div>
           ) : (
             scheduler.jobs.map((job) => (

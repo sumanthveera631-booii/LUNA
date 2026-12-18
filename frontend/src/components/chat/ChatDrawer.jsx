@@ -201,23 +201,15 @@ export function ChatDrawer() {
               }}
             >
               {/* Header */}
-              <div className="flex items-start justify-between gap-4 pb-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Sparkles
-                      className="h-4 w-4"
-                      style={{ color: "var(--accent)" }}
-                    />
-                    <h2 className="text-highlight font-editorial text-2xl font-medium">
-                      Ask LUNA
-                    </h2>
-                  </div>
-                  <p
-                    className="mt-1 text-xs"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    Grounded search across your indexed Gmail &amp; Telegram messages.
-                  </p>
+              <div className="flex items-center justify-between gap-4 pb-4">
+                <div className="flex items-center gap-2">
+                  <Sparkles
+                    className="h-4 w-4"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  <h2 className="text-highlight font-editorial text-2xl font-medium">
+                    Ask LUNA
+                  </h2>
                 </div>
 
                 <button
@@ -286,29 +278,21 @@ export function ChatDrawer() {
               {/* Conversation Body */}
               <div className="neu-inset flex-1 space-y-4 overflow-y-auto p-4" style={{ backgroundColor: "var(--surface)" }}>
                 {messages.length === 0 ? (
-                  <div className="space-y-3 py-4">
-                    <p
-                      className="text-xs font-medium uppercase tracking-wider"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      Quick Starters
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {STARTER_PROMPTS.map((prompt) => (
-                        <button
-                          key={prompt}
-                          type="button"
-                          onClick={() => sendQuestion(prompt)}
-                          className="luna-focus neu-button px-3.5 py-2 text-left text-xs font-medium"
-                          style={{
-                            backgroundColor: "var(--surface-secondary)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          <span className="text-highlight">{prompt}</span>
-                        </button>
-                      ))}
-                    </div>
+                  <div className="flex flex-wrap gap-2 py-2">
+                    {STARTER_PROMPTS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => sendQuestion(prompt)}
+                        className="luna-focus neu-button px-3.5 py-2 text-left text-xs font-medium"
+                        style={{
+                          backgroundColor: "var(--surface-secondary)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <span className="text-highlight">{prompt}</span>
+                      </button>
+                    ))}
                   </div>
                 ) : (
                   messages.map((entry) => (
@@ -435,7 +419,7 @@ export function ChatDrawer() {
                   <div
                     className="luna-badge luna-badge-muted neu-chip font-mono-code"
                   >
-                    Searching Supabase &amp; generating answer...
+                    Thinking...
                   </div>
                 )}
                 {gmailNotice && (
@@ -455,7 +439,7 @@ export function ChatDrawer() {
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder="Ask about emails, deadlines, offers, or Telegram chats..."
+                  placeholder="Ask about emails, deadlines, or chats..."
                   className="luna-focus neu-inset flex-1 px-4 py-2.5 text-sm placeholder:text-[var(--text-muted)]"
                   style={{
                     backgroundColor: "var(--surface)",

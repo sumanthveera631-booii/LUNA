@@ -76,9 +76,9 @@ export default function Overview() {
       icon: Layers,
     },
     {
-      label: "Gmail Scan Classified",
+      label: "Classified",
       value: totalClassified,
-      sub: `Skipped duplicates: ${totalSkipped}`,
+      sub: `Skipped: ${totalSkipped}`,
       icon: Sparkles,
     },
     {
@@ -88,7 +88,7 @@ export default function Overview() {
       icon: Archive,
     },
     {
-      label: "Scheduled Cleanups",
+      label: "Scheduled",
       value: stats?.scheduled_cleanups ?? 0,
       sub: `Failures: ${stats?.scan_failures ?? 0}`,
       icon: Clock,
@@ -98,14 +98,9 @@ export default function Overview() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Command Overview
-          </h2>
-          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            Live triage telemetry across Gmail, Telegram, and the 90-day cleanup lifecycle.
-          </p>
-        </div>
+        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+          Overview
+        </h2>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
@@ -133,7 +128,7 @@ export default function Overview() {
             }}
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{scanning ? "Scanning Batch..." : "Run Historical Scan"}</span>
+            <span>{scanning ? "Scanning..." : "Scan Inbox"}</span>
           </button>
         </div>
       </div>
@@ -180,12 +175,7 @@ export default function Overview() {
       {/* Historical Scan Progress */}
       <section className="luna-card neu-card rounded-xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-highlight inline-block text-sm font-semibold">Historical Inbox Scanner</h3>
-            <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-              Checkpointed Gmail pagination via <span className="font-mono-code">scan_jobs</span>
-            </p>
-          </div>
+          <h3 className="text-highlight inline-block text-sm font-semibold">Inbox Scan</h3>
           <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
             {scanning ? "SCANNING" : latestScan?.status || "IDLE"}
           </span>
@@ -212,7 +202,7 @@ export default function Overview() {
             Processed: {totalProcessed} · Classified: {totalClassified} · Skipped: {totalSkipped} · Failed:{" "}
             {latestScan?.total_failed ?? 0}
           </span>
-          <span>Updated: {formatShortDate(latestScan?.updated_at)}</span>
+          <span>{formatShortDate(latestScan?.updated_at)}</span>
         </div>
 
         {lastScanResult && (
@@ -223,17 +213,17 @@ export default function Overview() {
               color: "var(--text-secondary)",
             }}
           >
-            Last batch — processed {lastScanResult.batch?.processed ?? 0}, classified{" "}
-            {lastScanResult.batch?.classified ?? 0}, skipped {lastScanResult.batch?.skipped ?? 0}, has_more:{" "}
-            {String(lastScanResult.has_more)}
+            Batch: +{lastScanResult.batch?.classified ?? 0} classified ·{" "}
+            {lastScanResult.batch?.skipped ?? 0} skipped
+            {lastScanResult.has_more ? " · More queued" : " · Complete"}
           </div>
         )}
       </section>
 
       {/* 7-Category Breakdown */}
       <section className="luna-card neu-card rounded-xl p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <h3 className="text-highlight inline-block text-sm font-semibold">7-Category Taxonomy Distribution</h3>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-highlight inline-block text-sm font-semibold">Categories</h3>
           <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
             Scheduler: {schedulerStatus?.running ? "ACTIVE" : "STOPPED"} · Telegram:{" "}
             {schedulerStatus?.telegram_polling || "unknown"}
@@ -248,12 +238,7 @@ export default function Overview() {
                 key={cat.key}
                 className="luna-card-muted flex items-center justify-between rounded-lg p-3.5"
               >
-                <div>
-                  <span className={`luna-badge neu-chip ${cat.badgeClass}`}>{cat.label}</span>
-                  <p className="font-mono-code mt-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    {cat.key}
-                  </p>
-                </div>
+                <span className={`luna-badge neu-chip ${cat.badgeClass}`}>{cat.label}</span>
                 <span className="font-mono-code text-xl font-medium">{count}</span>
               </div>
             );

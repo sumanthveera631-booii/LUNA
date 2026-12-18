@@ -89,17 +89,9 @@ function ShellLayout() {
         <div>
           <div className="flex h-16 items-center justify-between px-4">
             {!collapsed && (
-              <div className="flex items-baseline gap-2">
-                <span className="font-editorial text-xl font-medium tracking-tight">
-                  LUNA
-                </span>
-                <span
-                  className="font-mono-code text-[10px] tracking-widest uppercase"
-                  style={{ color: "var(--accent)" }}
-                >
-                  TRIAGE
-                </span>
-              </div>
+              <span className="font-editorial text-xl font-medium tracking-tight">
+                LUNA
+              </span>
             )}
             <button
               type="button"
@@ -159,17 +151,6 @@ function ShellLayout() {
             })}
           </nav>
         </div>
-
-        {!collapsed && (
-          <div
-            className="font-mono-code p-4 text-[11px]"
-            style={{
-              color: "var(--text-muted)",
-            }}
-          >
-            Non-destructive mode · 90d safety
-          </div>
-        )}
       </aside>
 
       {/* Main Column */}

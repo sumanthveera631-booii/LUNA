@@ -104,14 +104,9 @@ export default function InboxExplorer() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Inbox Explorer
-          </h2>
-          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            Unified Gmail and Telegram stream indexed across the 7-category hierarchy.
-          </p>
-        </div>
+        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+          Inbox
+        </h2>
 
         <button
           type="button"
@@ -140,7 +135,7 @@ export default function InboxExplorer() {
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search subject, sender, summary, or subcategory..."
+              placeholder="Search messages..."
               className="luna-focus neu-inset w-full rounded-lg py-2 pr-3 pl-9 text-sm placeholder:text-[var(--text-muted)]"
               style={{
                 backgroundColor: "var(--surface)",
@@ -165,7 +160,7 @@ export default function InboxExplorer() {
                     color: active ? "#FFFFFF" : "var(--text-secondary)",
                   }}
                 >
-                  {platform === "ALL" ? "All Platforms" : platform}
+                  {platform === "ALL" ? "All" : platform}
                 </button>
               );
             })}
@@ -237,11 +232,11 @@ export default function InboxExplorer() {
       <div className="space-y-2.5">
         {loading && messages.length === 0 ? (
           <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            Loading classified messages...
+            Loading...
           </div>
         ) : filteredMessages.length === 0 ? (
           <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            No messages match the current filters.
+            No messages found.
           </div>
         ) : (
           filteredMessages.map((msg) => {
@@ -452,19 +447,19 @@ export default function InboxExplorer() {
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                     <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                    <span>AI Summary</span>
+                    <span>Summary</span>
                   </div>
                   <p className="mt-1.5 leading-relaxed">
-                    {selectedMessage.ai_summary || "No summary recorded."}
+                    {selectedMessage.ai_summary || "No summary."}
                   </p>
                 </div>
 
                 <div className="luna-card-muted rounded-xl p-4">
                   <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                    Classification Reasoning
+                    Reasoning
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    {selectedMessage.reasoning || "No reasoning recorded."}
+                    {selectedMessage.reasoning || "None"}
                   </p>
 
                   <div className="font-mono-code mt-4 grid grid-cols-2 gap-3 pt-3 text-xs">

@@ -56,14 +56,9 @@ export default function AuditLog() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Audit Ledger
-          </h2>
-          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            Real-time chronological record of every classification, cleanup, reminder, and override.
-          </p>
-        </div>
+        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+          Audit Log
+        </h2>
 
         <div className="flex items-center gap-2.5">
           <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
@@ -100,11 +95,11 @@ export default function AuditLog() {
       <div className="luna-card neu-card overflow-hidden rounded-xl">
         {loading && logs.length === 0 ? (
           <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            Loading audit events...
+            Loading...
           </div>
         ) : logs.length === 0 ? (
           <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            No audit events recorded yet.
+            No audit events.
           </div>
         ) : (
           <div className="space-y-2 p-3">

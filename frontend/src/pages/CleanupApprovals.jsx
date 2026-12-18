@@ -149,14 +149,9 @@ export default function CleanupApprovals() {
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Cleanup &amp; Approvals
-          </h2>
-          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            Permission-based 90-day commercial review and Telegram group exit approvals.
-          </p>
-        </div>
+        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+          Cleanup &amp; Approvals
+        </h2>
 
         <button
           type="button"
@@ -186,13 +181,13 @@ export default function CleanupApprovals() {
       {/* Section 1: Commercial 90-Day Review Queue */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-highlight inline-block text-base font-semibold">
-              1. Commercial {retentionDays}-Day Review Queue
+              Commercial Queue ({retentionDays}d)
             </h3>
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              Emails move to Gmail Trash only after approval or Day {retentionDays} (recoverable for 30 more days).
-            </p>
+            <span className="luna-badge luna-badge-muted neu-chip font-mono-code">
+              Trash at Day {retentionDays} · 30d Gmail recovery
+            </span>
           </div>
 
           {pendingCommercial.length > 0 && (
@@ -247,7 +242,7 @@ export default function CleanupApprovals() {
         <div className="space-y-2.5">
           {commercialRows.length === 0 ? (
             <div className="luna-card neu-card rounded-xl p-6 text-sm" style={{ color: "var(--text-secondary)" }}>
-              No commercial messages in queue.
+              No commercial items.
             </div>
           ) : (
             commercialRows.map((row) => {
@@ -375,17 +370,17 @@ export default function CleanupApprovals() {
 
       {/* Section 2: Telegram Approval Queue */}
       <section className="space-y-3">
-        <div>
-          <h3 className="text-highlight inline-block text-base font-semibold">2. Telegram Approval Queue</h3>
-          <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-            Groups and suspicious chats staged in <span className="font-mono-code">approval_queue</span>; LUNA never auto-exits without explicit approval.
-          </p>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h3 className="text-highlight inline-block text-base font-semibold">Telegram Approvals</h3>
+          <span className="luna-badge luna-badge-muted neu-chip font-mono-code">
+            Explicit approval required
+          </span>
         </div>
 
         <div className="space-y-2.5">
           {approvalRows.length === 0 ? (
             <div className="luna-card neu-card rounded-xl p-6 text-sm" style={{ color: "var(--text-secondary)" }}>
-              No pending Telegram approval items.
+              No pending approvals.
             </div>
           ) : (
             approvalRows.map((item) => (
