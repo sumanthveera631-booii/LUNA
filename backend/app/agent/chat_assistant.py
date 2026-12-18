@@ -1,0 +1,170 @@
+import re
+
+from app.agent.ai_router import generate_chat_response
+from app.db.supabase_client import supabase
+
+STOPWORDS = {
+    "any",
+    "are",
+    "can",
+    "did",
+    "for",
+    "from",
+    "have",
+    "how",
+    "important",
+    "messages",
+    "emails",
+    "recent",
+    "show",
+    "that",
+    "the",
+    "this",
+    "upcoming",
+    "what",
+    "when",
+    "where",
+    "which",
+    "with",
+}
+
+CHAT_SYSTEM_PROMPT = """You are LUNA, a grounded personal communication assistant over Gmail and Telegram.
+Answer the user's question strictly using ONLY the retrieved message records provided in the prompt.
+Rules:
+1. Cite the platform, sender, date, and subject/title for every claim you make.
+2. Never invent messages, senders, dates, links, or deadlines not present in the retrieved records.
+3. If no retrieved message answers the question, state clearly that no matching Gmail or Telegram message was found.
+4. Keep responses concise, structured, and easy to scan."""
+
+
+def _extract_keywords(question: str) -> list[str]:
+    tokens = re.findall(r"[a-zA-Z0-9]+", question.lower())
+    return [
+        tok for tok in dict.fromkeys(tokens)
+        if len(tok) >= 3 and tok not in STOPWORDS
+    ][:6]
+
+
+def _score_message(row: dict, keywords: list[str]) -> int:
+    if not keywords:
+        return 0
+    haystack = " ".join(
+        str(row.get(field) or "")
+        for field in ("title", "sender_name", "ai_summary", "subcategory", "snippet")
+    ).lower()
+    return sum(2 for kw in keywords if kw in haystack)
+
+
+def _fetch_context_messages(question: str, platform_filter: str) -> tuple[list[dict], list[dict]]:
+    if supabase is None:
+        raise RuntimeError("Supabase client is not configured.")
+
+    keywords = _extract_keywords(question)
+
+    recent_q = supabase.table("messages").select(
+        "id, platform, sender_name, sender_handle, title, ai_summary, category, subcategory, received_at, deadline, action_required"
+    )
+    if platform_filter in {"gmail", "telegram"}:
+        recent_q = recent_q.eq("platform", platform_filter)
+    recent_rows = (
+        recent_q.order("received_at", desc=True).limit(120).execute().data or []
+    )
+
+    imp_q = supabase.table("messages").select(
+        "id, platform, sender_name, sender_handle, title, ai_summary, category, subcategory, received_at, deadline, action_required"
+    )
+    if platform_filter in {"gmail", "telegram"}:
+        imp_q = imp_q.eq("platform", platform_filter)
+    imp_rows = (
+        imp_q.or_("category.eq.IMPORTANT,action_required.eq.true")
+        .order("received_at", desc=True)
+        .limit(30)
+        .execute()
+        .data
+        or []
+    )
+
+    deduped: dict[str, dict] = {}
+    for row in recent_rows + imp_rows:
+        row_id = row.get("id")
+        if row_id:
+            deduped[row_id] = row
+
+    scored = sorted(
+        deduped.values(),
+        key=lambda r: (
+            _score_message(r, keywords),
+            1 if r.get("category") == "IMPORTANT" or r.get("action_required") else 0,
+            str(r.get("received_at") or ""),
+        ),
+        reverse=True,
+    )
+
+    context_records = scored[:30]
+    matched_sources = [r for r in context_records if _score_message(r, keywords) > 0]
+    top_sources = (matched_sources or context_records)[:5]
+
+    return context_records, top_sources
+
+
+def _format_records(records: list[dict]) -> str:
+    if not records:
+        return "NO MATCHING MESSAGES FOUND IN DATABASE."
+
+    lines = []
+    for idx, row in enumerate(records, start=1):
+        lines.append(
+            f"[{idx}] platform={row.get('platform')} | date={row.get('received_at')} | "
+            f"sender={row.get('sender_name')} ({row.get('sender_handle') or 'n/a'}) | "
+            f"category={row.get('category')}/{row.get('subcategory') or ''} | "
+            f"subject={row.get('title')} | summary={row.get('ai_summary')} | "
+            f"deadline={row.get('deadline') or 'none'} | action_required={bool(row.get('action_required'))}"
+        )
+    return "\n".join(lines)
+
+
+def answer_user_question(
+    question: str,
+    platform_filter: str = "all",
+    preferred_provider: str | None = None,
+) -> dict:
+    """Answer a user query grounded on Supabase Gmail & Telegram messages."""
+    clean_question = question.strip()
+    if not clean_question:
+        raise ValueError("Question cannot be empty.")
+
+    records, top_sources = _fetch_context_messages(clean_question, platform_filter)
+    user_prompt = (
+        f"Platform Scope: {platform_filter}\n"
+        f"User Question: {clean_question}\n\n"
+        f"Retrieved Messages ({len(records)} records):\n"
+        f"{_format_records(records)}"
+    )
+
+    ai_result = generate_chat_response(
+        system_prompt=CHAT_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        preferred_provider=preferred_provider,
+    )
+
+    sources = [
+        {
+            "id": row.get("id"),
+            "platform": row.get("platform"),
+            "sender_name": row.get("sender_name"),
+            "title": row.get("title"),
+            "category": row.get("category"),
+            "subcategory": row.get("subcategory"),
+            "ai_summary": row.get("ai_summary"),
+            "received_at": row.get("received_at"),
+            "deadline": row.get("deadline"),
+        }
+        for row in top_sources
+    ]
+
+    return {
+        "answer": ai_result["text"],
+        "sources": sources,
+        "provider_used": ai_result["provider_used"],
+        "fallback_used": ai_result["fallback_used"],
+    }

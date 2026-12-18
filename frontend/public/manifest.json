@@ -1,0 +1,18 @@
+{
+  "name": "LUNA — Intelligent Communication Triage",
+  "short_name": "LUNA",
+  "description": "AI-powered Gmail & Telegram communication triage, historical scanner, and 90-day permission-based cleanup.",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "background_color": "#000000",
+  "theme_color": "#8B5CF6",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
