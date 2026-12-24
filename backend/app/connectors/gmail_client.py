@@ -786,10 +786,13 @@ def handle_cleanup_restore(message_id: str) -> dict:
 
 def _count_messages(
     account_keys: list[str] | None = None,
+    platform: str | None = None,
     **filters,
 ) -> int:
     db = _require_supabase()
     q = db.table("messages").select("id", count="exact", head=True)
+    if platform in {"gmail", "telegram"}:
+        q = q.eq("platform", platform)
     if account_keys:
         if len(account_keys) == 1:
             q = q.eq("account_key", account_keys[0])
@@ -803,23 +806,27 @@ def _count_messages(
     return q.execute().count or 0
 
 
-def get_system_stats(account_keys: list[str] | None = None) -> dict:
-    """Aggregate category counts and cleanup queue metrics scoped to active accounts."""
-    total_messages = _count_messages(account_keys=account_keys)
+def get_system_stats(
+    account_keys: list[str] | None = None,
+    platform: str | None = None,
+) -> dict:
+    """Aggregate category counts and cleanup queue metrics scoped to platform & active accounts."""
+    total_messages = _count_messages(account_keys=account_keys, platform=platform)
     category_counts = {
-        cat: _count_messages(account_keys=account_keys, category=cat)
+        cat: _count_messages(account_keys=account_keys, platform=platform, category=cat)
         for cat in PRIMARY_CATEGORIES
     }
     pending_deletions = _count_messages(
-        account_keys=account_keys, deletion_status="PENDING_REVIEW"
+        account_keys=account_keys, platform=platform, deletion_status="PENDING_REVIEW"
     )
     scheduled_cleanups = _count_messages(
         account_keys=account_keys,
+        platform=platform,
         deletion_status="PENDING_REVIEW",
         deletion_scheduled_not_null=True,
     )
     trashed_count = _count_messages(
-        account_keys=account_keys, deletion_status="TRASHED"
+        account_keys=account_keys, platform=platform, deletion_status="TRASHED"
     )
 
     latest_scan = get_latest_scan_status()

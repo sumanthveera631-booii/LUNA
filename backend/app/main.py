@@ -26,7 +26,9 @@ from app.connectors.profile_manager import (
     set_active_profile,
 )
 from app.connectors.telegram_client import (
+    bulk_leave_telegram_dialogs,
     execute_approval_decision,
+    list_telegram_entities,
     triage_telegram_dialogs,
 )
 from app.db.supabase_client import check_db_connection, supabase
@@ -106,6 +108,10 @@ class ChatAskRequest(BaseModel):
 class ActivateProfileRequest(BaseModel):
     platform: Literal["gmail", "telegram"]
     account_key: str
+
+
+class BulkLeaveRequest(BaseModel):
+    dialog_ids: list[int]
 
 
 @app.get("/health")
@@ -214,10 +220,31 @@ def cleanup_restore(payload: CleanupRestoreRequest):
 
 
 @app.get("/api/stats")
-def stats(account_key: list[str] | None = Query(default=None)):
-    """Return category counts, cleanup metrics, and scan failures scoped to account_key."""
+def stats(
+    account_key: list[str] | None = Query(default=None),
+    platform: Literal["gmail", "telegram"] | None = Query(default=None),
+):
+    """Return category counts, cleanup metrics, and scan failures scoped to platform & account_key."""
     try:
-        return get_system_stats(account_keys=account_key)
+        return get_system_stats(account_keys=account_key, platform=platform)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/telegram/entities")
+async def telegram_entities(limit: int = 150):
+    """List Telegram dialogs classified by smart category for the active profile."""
+    try:
+        return await list_telegram_entities(limit=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/telegram/bulk-leave")
+async def telegram_bulk_leave(payload: BulkLeaveRequest):
+    """Leave/delete multiple Telegram dialogs with rate-limit pacing."""
+    try:
+        return await bulk_leave_telegram_dialogs(payload.dialog_ids)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BrowserRouter,
   NavLink,
@@ -14,35 +14,51 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ScrollText,
+  Send,
   Settings as SettingsIcon,
   Trash2,
 } from "lucide-react";
+import { PlatformToggle } from "./components/PlatformToggle.jsx";
 import { ProfileSwitcher } from "./components/ProfileSwitcher.jsx";
 import { ThemeToggle } from "./components/ThemeToggle.jsx";
 import { ChatDrawer } from "./components/chat/ChatDrawer.jsx";
-import { ProfileProvider } from "./context/ProfileContext.jsx";
+import { ProfileProvider, useProfiles } from "./context/ProfileContext.jsx";
 import { apiRequest } from "./lib/api.js";
 import AuditLog from "./pages/AuditLog.jsx";
 import CleanupApprovals from "./pages/CleanupApprovals.jsx";
 import InboxExplorer from "./pages/InboxExplorer.jsx";
 import Overview from "./pages/Overview.jsx";
 import Settings from "./pages/Settings.jsx";
-
-const NAV_ITEMS = [
-  { path: "/", label: "Overview", icon: LayoutDashboard },
-  { path: "/inbox", label: "Inbox", icon: Inbox },
-  { path: "/cleanup", label: "Cleanup", icon: Trash2 },
-  { path: "/audit", label: "Audit Log", icon: ScrollText },
-  { path: "/settings", label: "Settings", icon: SettingsIcon },
-];
+import TelegramControl from "./pages/TelegramControl.jsx";
 
 function ShellLayout() {
   const location = useLocation();
+  const { activePlatform } = useProfiles();
   const [collapsed, setCollapsed] = useState(false);
   const [syncState, setSyncState] = useState({
     connected: false,
     label: "Checking",
   });
+
+  const navItems = useMemo(() => {
+    if (activePlatform === "telegram") {
+      return [
+        { path: "/", label: "Overview", icon: LayoutDashboard },
+        { path: "/inbox", label: "Inbox", icon: Inbox },
+        { path: "/telegram", label: "Telegram Control", icon: Send },
+        { path: "/cleanup", label: "Approvals", icon: Trash2 },
+        { path: "/audit", label: "Audit Log", icon: ScrollText },
+        { path: "/settings", label: "Settings", icon: SettingsIcon },
+      ];
+    }
+    return [
+      { path: "/", label: "Overview", icon: LayoutDashboard },
+      { path: "/inbox", label: "Inbox", icon: Inbox },
+      { path: "/cleanup", label: "Cleanup", icon: Trash2 },
+      { path: "/audit", label: "Audit Log", icon: ScrollText },
+      { path: "/settings", label: "Settings", icon: SettingsIcon },
+    ];
+  }, [activePlatform]);
 
   useEffect(() => {
     let active = true;
@@ -68,7 +84,7 @@ function ShellLayout() {
   }, []);
 
   const currentNav =
-    NAV_ITEMS.find((item) => item.path === location.pathname) || NAV_ITEMS[0];
+    navItems.find((item) => item.path === location.pathname) || navItems[0];
 
   return (
     <div
@@ -111,7 +127,7 @@ function ShellLayout() {
           </div>
 
           <nav className="space-y-1 p-3" aria-label="Primary Navigation">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = location.pathname === item.path;
               return (
@@ -146,7 +162,9 @@ function ShellLayout() {
                     }}
                   />
                   {!collapsed && (
-                    <span className="text-highlight relative z-10">{item.label}</span>
+                    <span className="text-highlight relative z-10">
+                      {item.label}
+                    </span>
                   )}
                 </NavLink>
               );
@@ -158,7 +176,7 @@ function ShellLayout() {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col pb-20 md:pb-0">
         <header
-          className="sticky top-0 z-30 flex h-16 items-center justify-between px-4 backdrop-blur-md sm:px-6"
+          className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 px-4 backdrop-blur-md sm:px-6"
           style={{
             backgroundColor: "var(--surface)",
             boxShadow: "0 4px 20px var(--shadow)",
@@ -176,9 +194,10 @@ function ShellLayout() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5">
+            <PlatformToggle />
             <ProfileSwitcher />
-            <span className="luna-badge luna-badge-primary neu-chip font-mono-code hidden sm:inline-flex">
+            <span className="luna-badge luna-badge-primary neu-chip font-mono-code hidden lg:inline-flex">
               <Activity className="h-3 w-3" />
               <span>{syncState.label}</span>
             </span>
@@ -189,7 +208,7 @@ function ShellLayout() {
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
           <AnimatePresence mode="wait">
             <motion.div
-              key={location.pathname}
+              key={`${activePlatform}:${location.pathname}`}
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
@@ -198,6 +217,7 @@ function ShellLayout() {
               <Routes location={location}>
                 <Route path="/" element={<Overview />} />
                 <Route path="/inbox" element={<InboxExplorer />} />
+                <Route path="/telegram" element={<TelegramControl />} />
                 <Route path="/cleanup" element={<CleanupApprovals />} />
                 <Route path="/audit" element={<AuditLog />} />
                 <Route path="/settings" element={<Settings />} />
@@ -210,26 +230,28 @@ function ShellLayout() {
       {/* Mobile Bottom Navigation */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed right-0 bottom-0 left-0 z-40 grid grid-cols-5 md:hidden"
+        className={`fixed right-0 bottom-0 left-0 z-40 grid md:hidden ${
+          navItems.length === 6 ? "grid-cols-6" : "grid-cols-5"
+        }`}
         style={{
           backgroundColor: "var(--surface)",
           boxShadow: "0 -4px 20px var(--shadow)",
         }}
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = location.pathname === item.path;
           return (
             <NavLink
               key={item.path}
               to={item.path}
-              className="luna-focus relative flex flex-col items-center justify-center gap-1 py-2.5 text-[11px]"
+              className="luna-focus relative flex flex-col items-center justify-center gap-1 py-2.5 text-[10px]"
               style={{
                 color: isActive ? "var(--accent)" : "var(--text-secondary)",
               }}
             >
               <Icon className="h-4 w-4" />
-              <span>{item.label}</span>
+              <span className="max-w-full truncate px-1">{item.label}</span>
             </NavLink>
           );
         })}

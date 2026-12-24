@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { Radio, RefreshCw } from "lucide-react";
+import { Play, Radio, RefreshCw } from "lucide-react";
 import { useProfiles } from "../context/ProfileContext.jsx";
+import { apiRequest } from "../lib/api.js";
 import { formatShortDate } from "../lib/categories.js";
 import { supabase } from "../lib/supabase.js";
 
 export default function AuditLog() {
-  const { activeAccountKeys } = useProfiles();
+  const { activePlatform, activeAccountKey } = useProfiles();
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
   const [realtimeActive, setRealtimeActive] = useState(false);
   const [error, setError] = useState("");
 
@@ -18,35 +20,33 @@ export default function AuditLog() {
       return;
     }
 
-    setLoading(true);
-    setError("");
-    let query = supabase
-      .from("audit_logs")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(100);
-
-    if (activeAccountKeys.length > 0) {
-      const orFilters = [
-        ...activeAccountKeys.map((k) => `account_key.eq.${k}`),
-        "account_key.is.null",
-      ];
-      query = query.or(orFilters.join(","));
+    if (!activeAccountKey) {
+      setLogs([]);
+      setLoading(false);
+      return;
     }
 
-    const { data, error: queryError } = await query;
+    setLoading(true);
+    setError("");
+    const { data, error: queryError } = await supabase
+      .from("audit_logs")
+      .select("*")
+      .eq("platform", activePlatform)
+      .eq("account_key", activeAccountKey)
+      .order("created_at", { ascending: false })
+      .limit(100);
 
     if (queryError) setError(queryError.message);
     else setLogs(data || []);
     setLoading(false);
-  }, [activeAccountKeys]);
+  }, [activePlatform, activeAccountKey]);
 
   useEffect(() => {
     fetchLogs();
-    if (!supabase) return undefined;
+    if (!supabase || !activeAccountKey) return undefined;
 
     const channel = supabase
-      .channel("luna-audit-logs")
+      .channel(`luna-audit-${activePlatform}-${activeAccountKey}`)
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "audit_logs" },
@@ -54,9 +54,8 @@ export default function AuditLog() {
           const entry = payload?.new;
           if (!entry) return;
           if (
-            activeAccountKeys.length > 0 &&
-            entry.account_key &&
-            !activeAccountKeys.includes(entry.account_key)
+            entry.platform !== activePlatform ||
+            entry.account_key !== activeAccountKey
           ) {
             return;
           }
@@ -70,14 +69,36 @@ export default function AuditLog() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [fetchLogs, activeAccountKeys]);
+  }, [fetchLogs, activePlatform, activeAccountKey]);
+
+  const handleRunScan = async () => {
+    setScanning(true);
+    setError("");
+    try {
+      const endpoint =
+        activePlatform === "gmail"
+          ? "/api/triage/gmail?limit=10"
+          : "/api/triage/telegram?limit=15";
+      await apiRequest(endpoint, { method: "POST" });
+      await fetchLogs();
+    } catch (err) {
+      setError(err.message || "Scan failed.");
+    } finally {
+      setScanning(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-          Audit Log
-        </h2>
+        <div className="flex items-center gap-3">
+          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+            Audit Log
+          </h2>
+          <span className="luna-badge luna-badge-primary neu-chip font-mono-code uppercase">
+            {activePlatform}
+          </span>
+        </div>
 
         <div className="flex items-center gap-2.5">
           <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
@@ -117,8 +138,20 @@ export default function AuditLog() {
             Loading...
           </div>
         ) : logs.length === 0 ? (
-          <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            No audit events.
+          <div className="flex flex-col items-center gap-3 p-8 text-center">
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+              No {activePlatform} audit events for this profile.
+            </span>
+            <button
+              type="button"
+              onClick={handleRunScan}
+              disabled={scanning}
+              className="luna-focus neu-button inline-flex items-center gap-2 px-4 py-2 text-xs font-medium disabled:opacity-50"
+              style={{ backgroundColor: "var(--primary)", color: "#FFFFFF" }}
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+            </button>
           </div>
         ) : (
           <div className="space-y-2 p-3">
@@ -141,7 +174,9 @@ export default function AuditLog() {
                       </span>
                     )}
                   </div>
-                  <p className="text-highlight inline-block text-sm font-medium">{entry.target_summary}</p>
+                  <p className="text-highlight inline-block text-sm font-medium">
+                    {entry.target_summary}
+                  </p>
                   <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
                     {entry.reasoning}
                   </p>

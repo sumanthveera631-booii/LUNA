@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 import shutil
 
 from telethon import TelegramClient
@@ -469,6 +470,301 @@ async def execute_approval_decision(approval_id: str, action: str) -> dict:
         )
 
     raise ValueError(f"Unsupported approval action: {action}")
+
+
+TRADING_SPAM_KEYWORDS = (
+    "crypto",
+    "trading",
+    "signals",
+    "forex",
+    "binance",
+    "pump",
+    "airdrop",
+    "bet",
+    "casino",
+    "teen patti",
+    "colour prediction",
+    "free money",
+    "invest",
+    "profit",
+    "jackpot",
+    "usdt",
+    "nifty",
+    "banknifty",
+    "options",
+    "intraday",
+)
+
+MOVIES_MEDIA_KEYWORDS = (
+    "movie",
+    "movies",
+    "cinema",
+    "film",
+    "webseries",
+    "series",
+    "hdrip",
+    "bluray",
+    "4k",
+    "1080p",
+    "720p",
+    "download",
+    "dvd",
+    "ott",
+    "netflix",
+    "prime",
+    "tamilrockers",
+    "movierulz",
+    "ibomma",
+    "anime",
+    "subtitle",
+)
+
+SHOPPING_DEALS_KEYWORDS = (
+    "deal",
+    "deals",
+    "loot",
+    "offer",
+    "offers",
+    "discount",
+    "coupon",
+    "amazon",
+    "flipkart",
+    "myntra",
+    "ajio",
+    "meesho",
+    "sale",
+    "cashback",
+    "promo",
+    "shopping",
+    "price drop",
+    "cheap",
+)
+
+FACTS_LEARNING_KEYWORDS = (
+    "fact",
+    "facts",
+    "trivia",
+    "knowledge",
+    "gk",
+    "quiz",
+    "science",
+    "history",
+    "daily",
+    "learn",
+    "study",
+    "notes",
+    "pdf",
+    "book",
+    "coding",
+    "python",
+    "ai",
+    "tech",
+    "news",
+    "upsc",
+    "gate",
+    "placement",
+    "job",
+    "internship",
+)
+
+AUTO_ADDED_KEYWORDS = (
+    "join",
+    "invite",
+    "share",
+    "earn",
+    "referral",
+    "sub4sub",
+)
+
+SMART_CATEGORIES = (
+    "BOTS",
+    "TRADING_SPAM",
+    "MOVIES_MEDIA",
+    "SHOPPING_DEALS",
+    "FACTS_LEARNING",
+    "AUTO_ADDED_UNNECESSARY",
+    "PERSONAL_OTHER",
+)
+
+
+def _matches_keywords(text: str, keywords: tuple[str, ...]) -> bool:
+    for kw in keywords:
+        if len(kw) <= 4 and " " not in kw:
+            if re.search(rf"\b{re.escape(kw)}\b", text):
+                return True
+        elif kw in text:
+            return True
+    return False
+
+
+def classify_telegram_entity(
+    name: str,
+    username: str,
+    entity_type: str,
+    last_message: str,
+    unread_count: int = 0,
+) -> dict:
+    """Fast deterministic smart classifier for Telegram contacts, groups, channels, and bots."""
+    clean_name = (name or "").strip()
+    clean_user = (username or "").strip().lower()
+    clean_type = (entity_type or "").strip().lower()
+    combined = f"{clean_name} {clean_user} {last_message or ''}".lower()
+
+    if clean_type == "bot" or clean_user.endswith("bot"):
+        return {
+            "smart_category": "BOTS",
+            "is_unnecessary": False,
+            "recommended_action": "KEEP",
+        }
+
+    if _matches_keywords(combined, TRADING_SPAM_KEYWORDS):
+        return {
+            "smart_category": "TRADING_SPAM",
+            "is_unnecessary": True,
+            "recommended_action": "LEAVE",
+        }
+
+    if _matches_keywords(combined, MOVIES_MEDIA_KEYWORDS):
+        return {
+            "smart_category": "MOVIES_MEDIA",
+            "is_unnecessary": False,
+            "recommended_action": "KEEP",
+        }
+
+    if _matches_keywords(combined, SHOPPING_DEALS_KEYWORDS):
+        return {
+            "smart_category": "SHOPPING_DEALS",
+            "is_unnecessary": False,
+            "recommended_action": "KEEP",
+        }
+
+    if _matches_keywords(combined, FACTS_LEARNING_KEYWORDS):
+        return {
+            "smart_category": "FACTS_LEARNING",
+            "is_unnecessary": False,
+            "recommended_action": "KEEP",
+        }
+
+    is_group_or_channel = clean_type in {"group", "supergroup", "channel"}
+    if is_group_or_channel and (
+        _matches_keywords(combined, AUTO_ADDED_KEYWORDS) or unread_count > 50
+    ):
+        return {
+            "smart_category": "AUTO_ADDED_UNNECESSARY",
+            "is_unnecessary": True,
+            "recommended_action": "LEAVE",
+        }
+
+    return {
+        "smart_category": "PERSONAL_OTHER",
+        "is_unnecessary": False,
+        "recommended_action": "KEEP",
+    }
+
+
+async def list_telegram_entities(limit: int = 150) -> dict:
+    """List Telegram dialogs with smart categories and unnecessary flags."""
+    if not 1 <= limit <= 300:
+        raise ValueError("limit must be between 1 and 300.")
+
+    client, account_key = await get_telegram_client()
+    smart_counts = {cat: 0 for cat in SMART_CATEGORIES}
+    entities = []
+
+    try:
+        dialogs = await client.get_dialogs(limit=limit)
+        for dialog in dialogs:
+            entity = dialog.entity
+            if getattr(entity, "bot", False):
+                entity_type = "bot"
+            elif dialog.is_channel and not getattr(entity, "megagroup", False):
+                entity_type = "channel"
+            elif dialog.is_group or getattr(entity, "megagroup", False):
+                entity_type = "supergroup" if getattr(entity, "megagroup", False) else "group"
+            else:
+                entity_type = "private"
+
+            name = dialog.name or f"Dialog {dialog.id}"
+            username = getattr(entity, "username", None) or ""
+            last_message = (
+                getattr(dialog.message, "message", None) or ""
+            )
+            unread_count = int(dialog.unread_count or 0)
+            smart = classify_telegram_entity(
+                name=name,
+                username=username,
+                entity_type=entity_type,
+                last_message=last_message,
+                unread_count=unread_count,
+            )
+            smart_counts[smart["smart_category"]] += 1
+
+            entities.append(
+                {
+                    "id": int(dialog.id),
+                    "name": name,
+                    "username": username,
+                    "entity_type": entity_type,
+                    "unread_count": unread_count,
+                    "last_message": last_message[:200],
+                    "date": (
+                        dialog.date.astimezone(timezone.utc).isoformat()
+                        if getattr(dialog, "date", None)
+                        else None
+                    ),
+                    **smart,
+                }
+            )
+    finally:
+        await client.disconnect()
+
+    return {
+        "account_key": account_key,
+        "entities": entities,
+        "smart_counts": smart_counts,
+        "total": len(entities),
+    }
+
+
+async def bulk_leave_telegram_dialogs(dialog_ids: list[int]) -> dict:
+    """Leave/delete multiple Telegram dialogs with 0.35s rate-limit pacing."""
+    unique_ids = list(dict.fromkeys(int(did) for did in dialog_ids))
+    if not unique_ids:
+        return {"succeeded": [], "failed": [], "total": 0}
+
+    client, account_key = await get_telegram_client()
+    succeeded = []
+    failed = []
+
+    try:
+        for index, did in enumerate(unique_ids):
+            try:
+                await client.delete_dialog(did)
+                succeeded.append(did)
+            except Exception as exc:
+                failed.append({"dialog_id": did, "error": str(exc)})
+            if index < len(unique_ids) - 1:
+                await asyncio.sleep(0.35)
+    finally:
+        await client.disconnect()
+
+    await asyncio.to_thread(
+        _log_tg_audit,
+        "TG_BULK_LEAVE",
+        f"Left {len(succeeded)}/{len(unique_ids)} Telegram dialogs",
+        "User executed multi-select bulk leave from Telegram Control.",
+        account_key,
+        None,
+        None,
+        False,
+        {"succeeded": succeeded, "failed": failed, "total": len(unique_ids)},
+    )
+
+    return {
+        "succeeded": succeeded,
+        "failed": failed,
+        "total": len(unique_ids),
+    }
 
 
 async def _authorize_session() -> None:

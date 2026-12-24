@@ -34,17 +34,22 @@ const PROVIDERS = [
 ];
 
 export function ChatDrawer() {
-  const { activeGmail, activeTelegram, activeAccountKeys } = useProfiles();
+  const { activePlatform, activeGmail, activeTelegram, activeAccountKeys } =
+    useProfiles();
   const connectedEmail = activeGmail?.account_key || null;
 
   const [isOpen, setIsOpen] = useState(false);
-  const [platform, setPlatform] = useState("all");
+  const [platform, setPlatform] = useState(activePlatform || "gmail");
   const [provider, setProvider] = useState("auto");
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState([]);
   const [gmailNotice, setGmailNotice] = useState("");
   const endRef = useRef(null);
+
+  useEffect(() => {
+    setPlatform(activePlatform);
+  }, [activePlatform]);
 
   useEffect(() => {
     if (isOpen) {

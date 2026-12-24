@@ -134,16 +134,15 @@ LUNA runs an embedded `AsyncIOScheduler` inside FastAPI's `lifespan` with 4 back
 - **Neumorphic Depth & Text Highlight Effects:** LUNA uses borderless Neumorphic surfaces differentiated solely by paired soft shadows (`.neu-card`, `.neu-inset`, `.neu-button`, `.neu-chip`, `.neu-progress`), smooth delayed card lifts (`320ms`, `60ms` delay), and subtle scale-up `.text-highlight` hovers across both themes while preserving keyboard focus rings and reduced-motion preferences.
 - **Dual-AI Chat Drawer:** A global bottom-right launcher opens a half-page slide-over drawer (`ChatDrawer`) backed by `POST /api/chat/ask`. Queries run grounded citation search over indexed Gmail and Telegram messages in Supabase via `ai_router.py`, automatically failing over between **Google Gemini** and **Groq (`openai/gpt-oss-120b`)** on rate limits, timeouts, or API errors.
 - **Direct Gmail Deep-Links:** Every Gmail message card, detail drawer header, and `ChatDrawer` source citation opens that exact email in Gmail in a new tab (`https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>`) scoped to the currently active Gmail profile.
-- **Instagram-Style Multi-Profile Switcher:** A global header `ProfileSwitcher` isolates Gmail (`backend/profiles/gmail/token_*.json`) and Telegram (`backend/profiles/telegram/tg_*.session`) accounts in `luna_profiles` and stamps `account_key` across `messages`, `approval_queue`, `audit_logs`, Overview stats, Inbox, Cleanup/Approvals, and Ask LUNA Chat.
+- **Instagram-Style Multi-Profile Switcher & Global Gmail / Telegram Workspace Toggle:** A global header `PlatformToggle` (`Gmail` | `Telegram`) paired with `ProfileSwitcher` (`backend/profiles/gmail/token_*.json`, `backend/profiles/telegram/tg_*.session` in `luna_profiles`) instantly isolates Overview, Inbox, Cleanup/Approvals, Telegram Control, Audit Log, and Ask LUNA Chat to the active platform and profile.
+- **Smart Telegram Categorization & Multi-Select Bulk Leave:** `TelegramControl` classifies all contacts, groups, channels, and bots via `classify_telegram_entity()` (`Movies & Media`, `Bots`, `Shopping Deals`, `Facts & Learning`, `Trading / Spam`, `Auto-Added / Unnecessary`, `Contacts / Other`), surfaces `Select All Unnecessary`, and leaves selected dialogs safely via `POST /api/telegram/bulk-leave` (`0.35s` rate-limit pacing + `TG_BULK_LEAVE` audit entry).
 
 ### Profile & Core API Endpoints
 
-- `GET /api/profiles` — list saved & active Gmail/Telegram profiles (auto-migrates legacy `token.json`)
-- `POST /api/profiles/activate` — switch active Gmail or Telegram profile (`{platform, account_key}`)
-- `POST /api/profiles/gmail/add` — authenticate and activate an additional Gmail account via OAuth
-- `DELETE /api/profiles/{platform}/{account_key}` — delete a saved profile and its local token/session file
-- `GET /api/stats?account_key=...` — category counts and cleanup metrics scoped to active profile(s)
-- `POST /api/chat/ask` — grounded Dual-AI Q&A scoped by `account_key` / `account_keys`
+- `GET /api/profiles`, `POST /api/profiles/activate`, `POST /api/profiles/gmail/add`, `DELETE /api/profiles/{platform}/{account_key}`
+- `GET /api/stats?platform=...&account_key=...` — category counts and cleanup metrics isolated to active platform + profile
+- `GET /api/telegram/entities` & `POST /api/telegram/bulk-leave` — smart Telegram entity classification and rate-limited bulk dialog exit
+- `POST /api/chat/ask` — grounded Dual-AI Q&A scoped by `platform`, `account_key` / `account_keys`
 - `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `POST /api/triage/telegram`, `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide`
 - **Mobile PWA:** Configured via `frontend/public/manifest.json` (`display: "standalone"`). Open LUNA in Chrome/Edge or iOS Safari and choose **Add to Home Screen / Install App**.
 

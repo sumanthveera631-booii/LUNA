@@ -10,8 +10,12 @@ import { apiRequest } from "../lib/api.js";
 
 const STORAGE_GMAIL_KEY = "luna-active-gmail";
 const STORAGE_TELEGRAM_KEY = "luna-active-telegram";
+const STORAGE_PLATFORM_KEY = "luna_active_platform";
 
 const ProfileContext = createContext({
+  activePlatform: "gmail",
+  setActivePlatform: () => {},
+  activeAccountKey: null,
   gmailProfiles: [],
   telegramProfiles: [],
   activeGmail: null,
@@ -43,7 +47,13 @@ function writeStorage(key, value) {
   }
 }
 
+function getInitialPlatform() {
+  const saved = readStorage(STORAGE_PLATFORM_KEY);
+  return saved === "telegram" ? "telegram" : "gmail";
+}
+
 export function ProfileProvider({ children }) {
+  const [activePlatform, setActivePlatformState] = useState(getInitialPlatform);
   const [gmailProfiles, setGmailProfiles] = useState([]);
   const [telegramProfiles, setTelegramProfiles] = useState([]);
   const [activeGmail, setActiveGmail] = useState(null);
@@ -51,6 +61,12 @@ export function ProfileProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState("");
+
+  const setActivePlatform = useCallback((platform) => {
+    const next = platform === "telegram" ? "telegram" : "gmail";
+    setActivePlatformState(next);
+    writeStorage(STORAGE_PLATFORM_KEY, next);
+  }, []);
 
   const applyProfileState = useCallback((data) => {
     const gmailList = data?.gmail || [];
@@ -158,9 +174,17 @@ export function ProfileProvider({ children }) {
     [activeGmail, activeTelegram]
   );
 
+  const activeAccountKey =
+    activePlatform === "gmail"
+      ? activeGmail?.account_key || null
+      : activeTelegram?.account_key || null;
+
   return (
     <ProfileContext.Provider
       value={{
+        activePlatform,
+        setActivePlatform,
+        activeAccountKey,
         gmailProfiles,
         telegramProfiles,
         activeGmail,

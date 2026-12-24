@@ -13,7 +13,7 @@ import { apiRequest } from "../lib/api.js";
 import { CATEGORIES, formatShortDate } from "../lib/categories.js";
 
 export default function Overview() {
-  const { activeAccountKeys, activeGmail, activeTelegram } = useProfiles();
+  const { activePlatform, activeAccountKey } = useProfiles();
   const [stats, setStats] = useState(null);
   const [scanStatus, setScanStatus] = useState(null);
   const [schedulerStatus, setSchedulerStatus] = useState(null);
@@ -26,42 +26,49 @@ export default function Overview() {
     setLoading(true);
     setError("");
     try {
-      const qs =
-        activeAccountKeys.length > 0
-          ? `?${activeAccountKeys
-              .map((k) => `account_key=${encodeURIComponent(k)}`)
-              .join("&")}`
-          : "";
-      const [statsRes, scanRes, schedRes] = await Promise.all([
-        apiRequest(`/api/stats${qs}`),
-        apiRequest("/api/scan/status"),
+      const params = new URLSearchParams();
+      params.set("platform", activePlatform);
+      if (activeAccountKey) {
+        params.append("account_key", activeAccountKey);
+      }
+
+      const requests = [
+        apiRequest(`/api/stats?${params.toString()}`),
         apiRequest("/api/scheduler/status"),
-      ]);
+      ];
+      if (activePlatform === "gmail") {
+        requests.push(apiRequest("/api/scan/status"));
+      }
+
+      const [statsRes, schedRes, scanRes] = await Promise.all(requests);
       setStats(statsRes);
-      setScanStatus(scanRes);
       setSchedulerStatus(schedRes);
+      setScanStatus(scanRes || null);
     } catch (err) {
       setError(err.message || "Failed to load dashboard metrics.");
     } finally {
       setLoading(false);
     }
-  }, [activeAccountKeys]);
+  }, [activePlatform, activeAccountKey]);
 
   useEffect(() => {
+    setLastScanResult(null);
     loadData();
-  }, [loadData, activeGmail?.account_key, activeTelegram?.account_key]);
+  }, [loadData]);
 
-  const handleHistoricalScan = async () => {
+  const handleRunScan = async () => {
     setScanning(true);
     setError("");
     try {
-      const result = await apiRequest("/api/scan/gmail/historical?batch_size=25", {
-        method: "POST",
-      });
+      const endpoint =
+        activePlatform === "gmail"
+          ? "/api/scan/gmail/historical?batch_size=25"
+          : "/api/triage/telegram?limit=15";
+      const result = await apiRequest(endpoint, { method: "POST" });
       setLastScanResult(result);
       await loadData();
     } catch (err) {
-      setError(err.message || "Historical scan failed.");
+      setError(err.message || "Scan failed.");
     } finally {
       setScanning(false);
     }
@@ -73,20 +80,26 @@ export default function Overview() {
   const totalSkipped = latestScan?.total_skipped ?? 0;
   const scanProgressPct =
     totalProcessed > 0
-      ? Math.min(100, Math.round(((totalClassified + totalSkipped) / totalProcessed) * 100))
+      ? Math.min(
+          100,
+          Math.round(((totalClassified + totalSkipped) / totalProcessed) * 100)
+        )
       : 0;
 
+  const isGmail = activePlatform === "gmail";
   const kpis = [
     {
       label: "Total Messages",
       value: stats?.total_messages ?? 0,
-      sub: `Gmail scanned: ${totalProcessed}`,
+      sub: isGmail
+        ? `Gmail scanned: ${totalProcessed}`
+        : `Account: ${activeAccountKey || "None"}`,
       icon: Layers,
     },
     {
       label: "Classified",
-      value: totalClassified,
-      sub: `Skipped: ${totalSkipped}`,
+      value: isGmail ? totalClassified : stats?.total_messages ?? 0,
+      sub: isGmail ? `Skipped: ${totalSkipped}` : "Telegram triage",
       icon: Sparkles,
     },
     {
@@ -106,9 +119,14 @@ export default function Overview() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-          Overview
-        </h2>
+        <div className="flex items-center gap-3">
+          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+            Overview
+          </h2>
+          <span className="luna-badge luna-badge-primary neu-chip font-mono-code uppercase">
+            {activePlatform}
+          </span>
+        </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
@@ -121,13 +139,15 @@ export default function Overview() {
               color: "var(--text-primary)",
             }}
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+            />
             <span>Refresh</span>
           </button>
 
           <button
             type="button"
-            onClick={handleHistoricalScan}
+            onClick={handleRunScan}
             disabled={scanning}
             className="luna-focus neu-button inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition-opacity disabled:opacity-60"
             style={{
@@ -136,7 +156,13 @@ export default function Overview() {
             }}
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{scanning ? "Scanning..." : "Scan Inbox"}</span>
+            <span>
+              {scanning
+                ? "Scanning..."
+                : isGmail
+                  ? "Scan Inbox"
+                  : "Scan Telegram"}
+            </span>
           </button>
         </div>
       </div>
@@ -149,7 +175,10 @@ export default function Overview() {
             color: "var(--text-primary)",
           }}
         >
-          <AlertTriangle className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+          <AlertTriangle
+            className="h-4 w-4 shrink-0"
+            style={{ color: "var(--accent)" }}
+          />
           <span>{error}</span>
         </div>
       )}
@@ -172,7 +201,10 @@ export default function Overview() {
               <div className="font-mono-code mt-3 text-3xl font-medium">
                 {loading && !stats ? "—" : item.value}
               </div>
-              <p className="font-mono-code mt-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
+              <p
+                className="font-mono-code mt-1.5 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
                 {item.sub}
               </p>
             </div>
@@ -180,61 +212,106 @@ export default function Overview() {
         })}
       </div>
 
-      {/* Historical Scan Progress */}
-      <section className="luna-card neu-card rounded-xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-highlight inline-block text-sm font-semibold">Inbox Scan</h3>
-          <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
-            {scanning ? "SCANNING" : latestScan?.status || "IDLE"}
+      {!loading && stats?.total_messages === 0 && (
+        <div className="luna-card neu-card flex flex-wrap items-center justify-between gap-4 rounded-xl p-5">
+          <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+            No {isGmail ? "Gmail" : "Telegram"} items synced for this profile yet.
           </span>
+          <button
+            type="button"
+            onClick={handleRunScan}
+            disabled={scanning}
+            className="luna-focus neu-button inline-flex items-center gap-2 px-4 py-2 text-xs font-medium disabled:opacity-50"
+            style={{ backgroundColor: "var(--primary)", color: "#FFFFFF" }}
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+          </button>
         </div>
+      )}
 
-        <div
-          className="neu-progress mt-4 h-2 w-full overflow-hidden rounded-full"
-          style={{ backgroundColor: "var(--surface-tertiary)" }}
-        >
+      {/* Platform Sync Card */}
+      {isGmail ? (
+        <section className="luna-card neu-card rounded-xl p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="text-highlight inline-block text-sm font-semibold">
+              Inbox Scan
+            </h3>
+            <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
+              {scanning ? "SCANNING" : latestScan?.status || "IDLE"}
+            </span>
+          </div>
+
           <div
-            className="h-full rounded-full transition-all duration-500"
-            style={{
-              width: `${scanning ? Math.max(scanProgressPct, 15) : scanProgressPct}%`,
-              backgroundColor: "var(--accent)",
-            }}
-          />
-        </div>
+            className="neu-progress mt-4 h-2 w-full overflow-hidden rounded-full"
+            style={{ backgroundColor: "var(--surface-tertiary)" }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-500"
+              style={{
+                width: `${
+                  scanning ? Math.max(scanProgressPct, 15) : scanProgressPct
+                }%`,
+                backgroundColor: "var(--accent)",
+              }}
+            />
+          </div>
 
-        <div
-          className="font-mono-code mt-3 flex flex-wrap items-center justify-between gap-2 text-xs"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <span>
-            Processed: {totalProcessed} · Classified: {totalClassified} · Skipped: {totalSkipped} · Failed:{" "}
-            {latestScan?.total_failed ?? 0}
-          </span>
-          <span>{formatShortDate(latestScan?.updated_at)}</span>
-        </div>
-
-        {lastScanResult && (
           <div
-            className="neu-inset font-mono-code mt-3 rounded-lg p-3 text-xs"
+            className="font-mono-code mt-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <span>
+              Processed: {totalProcessed} · Classified: {totalClassified} ·
+              Skipped: {totalSkipped} · Failed: {latestScan?.total_failed ?? 0}
+            </span>
+            <span>{formatShortDate(latestScan?.updated_at)}</span>
+          </div>
+
+          {lastScanResult && (
+            <div
+              className="neu-inset font-mono-code mt-3 rounded-lg p-3 text-xs"
+              style={{
+                backgroundColor: "var(--surface-secondary)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Batch: +{lastScanResult.batch?.classified ?? 0} classified ·{" "}
+              {lastScanResult.batch?.skipped ?? 0} skipped
+              {lastScanResult.has_more ? " · More queued" : " · Complete"}
+            </div>
+          )}
+        </section>
+      ) : (
+        lastScanResult && (
+          <div
+            className="neu-inset font-mono-code rounded-xl p-4 text-xs"
             style={{
               backgroundColor: "var(--surface-secondary)",
               color: "var(--text-secondary)",
             }}
           >
-            Batch: +{lastScanResult.batch?.classified ?? 0} classified ·{" "}
-            {lastScanResult.batch?.skipped ?? 0} skipped
-            {lastScanResult.has_more ? " · More queued" : " · Complete"}
+            Telegram scan: {lastScanResult.processed ?? 0} processed ·{" "}
+            {lastScanResult.important ?? 0} important ·{" "}
+            {lastScanResult.queued_for_approval ?? 0} queued
           </div>
-        )}
-      </section>
+        )
+      )}
 
       {/* 7-Category Breakdown */}
       <section className="luna-card neu-card rounded-xl p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-highlight inline-block text-sm font-semibold">Categories</h3>
-          <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
-            Scheduler: {schedulerStatus?.running ? "ACTIVE" : "STOPPED"} · Telegram:{" "}
-            {schedulerStatus?.telegram_polling || "unknown"}
+          <h3 className="text-highlight inline-block text-sm font-semibold">
+            Categories
+          </h3>
+          <span
+            className="font-mono-code text-xs"
+            style={{ color: "var(--text-muted)" }}
+          >
+            Scheduler: {schedulerStatus?.running ? "ACTIVE" : "STOPPED"} ·{" "}
+            {isGmail
+              ? `Gmail: ${activeAccountKey || "None"}`
+              : `Telegram: ${schedulerStatus?.telegram_polling || "unknown"}`}
           </span>
         </div>
 
@@ -246,8 +323,12 @@ export default function Overview() {
                 key={cat.key}
                 className="luna-card-muted flex items-center justify-between rounded-lg p-3.5"
               >
-                <span className={`luna-badge neu-chip ${cat.badgeClass}`}>{cat.label}</span>
-                <span className="font-mono-code text-xl font-medium">{count}</span>
+                <span className={`luna-badge neu-chip ${cat.badgeClass}`}>
+                  {cat.label}
+                </span>
+                <span className="font-mono-code text-xl font-medium">
+                  {count}
+                </span>
               </div>
             );
           })}

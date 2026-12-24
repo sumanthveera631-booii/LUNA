@@ -5,26 +5,28 @@ import {
   ExternalLink,
   Mail,
   MessageSquare,
+  Play,
   RefreshCw,
   Search,
   Sparkles,
   X,
 } from "lucide-react";
 import { useProfiles } from "../context/ProfileContext.jsx";
+import { apiRequest } from "../lib/api.js";
 import { supabase } from "../lib/supabase.js";
 import { CATEGORIES, formatShortDate, getCategoryMeta } from "../lib/categories.js";
 import { getGmailMessageUrl, getMessageUrl } from "../lib/messageLinks.js";
 
 export default function InboxExplorer() {
-  const { activeGmail, activeTelegram, activeAccountKeys } = useProfiles();
+  const { activePlatform, activeAccountKey, activeGmail } = useProfiles();
   const connectedEmail = activeGmail?.account_key || null;
 
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [scanning, setScanning] = useState(false);
   const [error, setError] = useState("");
   const [gmailNotice, setGmailNotice] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("ALL");
-  const [platformFilter, setPlatformFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMessage, setSelectedMessage] = useState(null);
 
@@ -35,29 +37,21 @@ export default function InboxExplorer() {
       return;
     }
 
-    setLoading(true);
-    setError("");
-    let query = supabase
-      .from("messages")
-      .select("*")
-      .order("received_at", { ascending: false })
-      .limit(200);
-
-    if (platformFilter === "gmail") {
-      query = query.eq("platform", "gmail");
-      if (activeGmail?.account_key) {
-        query = query.eq("account_key", activeGmail.account_key);
-      }
-    } else if (platformFilter === "telegram") {
-      query = query.eq("platform", "telegram");
-      if (activeTelegram?.account_key) {
-        query = query.eq("account_key", activeTelegram.account_key);
-      }
-    } else if (activeAccountKeys.length > 0) {
-      query = query.in("account_key", activeAccountKeys);
+    if (!activeAccountKey) {
+      setMessages([]);
+      setLoading(false);
+      return;
     }
 
-    const { data, error: queryError } = await query;
+    setLoading(true);
+    setError("");
+    const { data, error: queryError } = await supabase
+      .from("messages")
+      .select("*")
+      .eq("platform", activePlatform)
+      .eq("account_key", activeAccountKey)
+      .order("received_at", { ascending: false })
+      .limit(200);
 
     if (queryError) {
       setError(queryError.message);
@@ -65,25 +59,35 @@ export default function InboxExplorer() {
       setMessages(data || []);
     }
     setLoading(false);
-  }, [
-    platformFilter,
-    activeGmail?.account_key,
-    activeTelegram?.account_key,
-    activeAccountKeys,
-  ]);
+  }, [activePlatform, activeAccountKey]);
 
   useEffect(() => {
     setSelectedMessage(null);
+    setCategoryFilter("ALL");
     fetchMessages();
   }, [fetchMessages]);
+
+  const handleRunScan = async () => {
+    setScanning(true);
+    setError("");
+    try {
+      const endpoint =
+        activePlatform === "gmail"
+          ? "/api/triage/gmail?limit=10"
+          : "/api/triage/telegram?limit=15";
+      await apiRequest(endpoint, { method: "POST" });
+      await fetchMessages();
+    } catch (err) {
+      setError(err.message || "Scan failed.");
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return messages.filter((msg) => {
       if (categoryFilter !== "ALL" && msg.category !== categoryFilter) {
-        return false;
-      }
-      if (platformFilter !== "ALL" && msg.platform !== platformFilter) {
         return false;
       }
       if (!q) return true;
@@ -97,14 +101,19 @@ export default function InboxExplorer() {
         .filter(Boolean)
         .some((field) => String(field).toLowerCase().includes(q));
     });
-  }, [messages, categoryFilter, platformFilter, searchQuery]);
+  }, [messages, categoryFilter, searchQuery]);
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-          Inbox
-        </h2>
+        <div className="flex items-center gap-3">
+          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
+            Inbox
+          </h2>
+          <span className="luna-badge luna-badge-primary neu-chip font-mono-code uppercase">
+            {activePlatform}
+          </span>
+        </div>
 
         <button
           type="button"
@@ -123,46 +132,22 @@ export default function InboxExplorer() {
 
       {/* Filters */}
       <div className="luna-card neu-card space-y-3 rounded-xl p-4">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <div className="relative flex-1">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search messages..."
-              className="luna-focus neu-inset w-full rounded-lg py-2 pr-3 pl-9 text-sm placeholder:text-[var(--text-muted)]"
-              style={{
-                backgroundColor: "var(--surface)",
-                color: "var(--text-primary)",
-              }}
-            />
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {["ALL", "gmail", "telegram"].map((platform) => {
-              const active = platformFilter === platform;
-              return (
-                <button
-                  key={platform}
-                  type="button"
-                  onClick={() => setPlatformFilter(platform)}
-                  className="luna-focus neu-button rounded-lg px-3 py-1.5 text-xs font-medium capitalize transition-colors"
-                  style={{
-                    backgroundColor: active
-                      ? "var(--primary)"
-                      : "var(--surface-secondary)",
-                    color: active ? "#FFFFFF" : "var(--text-secondary)",
-                  }}
-                >
-                  {platform === "ALL" ? "All" : platform}
-                </button>
-              );
-            })}
-          </div>
+        <div className="relative">
+          <Search
+            className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
+            style={{ color: "var(--text-muted)" }}
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search messages..."
+            className="luna-focus neu-inset w-full rounded-lg py-2 pr-3 pl-9 text-sm placeholder:text-[var(--text-muted)]"
+            style={{
+              backgroundColor: "var(--surface)",
+              color: "var(--text-primary)",
+            }}
+          />
         </div>
 
         <div className="flex flex-wrap gap-1.5">
@@ -231,6 +216,22 @@ export default function InboxExplorer() {
         {loading && messages.length === 0 ? (
           <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
             Loading...
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="luna-card neu-card flex flex-col items-center gap-3 rounded-xl p-8 text-center">
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+              No {activePlatform} messages synced for this profile.
+            </span>
+            <button
+              type="button"
+              onClick={handleRunScan}
+              disabled={scanning}
+              className="luna-focus neu-button inline-flex items-center gap-2 px-4 py-2 text-xs font-medium disabled:opacity-50"
+              style={{ backgroundColor: "var(--primary)", color: "#FFFFFF" }}
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+            </button>
           </div>
         ) : filteredMessages.length === 0 ? (
           <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
