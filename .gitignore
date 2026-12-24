@@ -6,3 +6,5 @@ dist/
 *.session
 credentials.json
 token.json
+token_*.json
+profiles/

@@ -10,12 +10,15 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { apiRequest } from "../lib/api.js";
+import { useProfiles } from "../context/ProfileContext.jsx";
 import { supabase } from "../lib/supabase.js";
 import { CATEGORIES, formatShortDate, getCategoryMeta } from "../lib/categories.js";
 import { getGmailMessageUrl, getMessageUrl } from "../lib/messageLinks.js";
 
 export default function InboxExplorer() {
+  const { activeGmail, activeTelegram, activeAccountKeys } = useProfiles();
+  const connectedEmail = activeGmail?.account_key || null;
+
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -24,32 +27,6 @@ export default function InboxExplorer() {
   const [platformFilter, setPlatformFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMessage, setSelectedMessage] = useState(null);
-  const [connectedEmail, setConnectedEmail] = useState(null);
-
-  const loadConnectedEmail = useCallback(async () => {
-    try {
-      const acct = await apiRequest("/api/accounts/status");
-      const liveEmail =
-        acct?.gmail?.email || acct?.settings?.active_gmail_email || "";
-      if (liveEmail) {
-        setConnectedEmail(liveEmail);
-        return;
-      }
-    } catch {
-      // Fall back to Supabase luna_settings when backend is unreachable.
-    }
-
-    if (supabase) {
-      const { data } = await supabase
-        .from("luna_settings")
-        .select("active_gmail_email")
-        .eq("id", 1)
-        .limit(1);
-      if (data?.[0]?.active_gmail_email) {
-        setConnectedEmail(data[0].active_gmail_email);
-      }
-    }
-  }, []);
 
   const fetchMessages = useCallback(async () => {
     if (!supabase) {
@@ -60,11 +37,27 @@ export default function InboxExplorer() {
 
     setLoading(true);
     setError("");
-    const { data, error: queryError } = await supabase
+    let query = supabase
       .from("messages")
       .select("*")
       .order("received_at", { ascending: false })
       .limit(200);
+
+    if (platformFilter === "gmail") {
+      query = query.eq("platform", "gmail");
+      if (activeGmail?.account_key) {
+        query = query.eq("account_key", activeGmail.account_key);
+      }
+    } else if (platformFilter === "telegram") {
+      query = query.eq("platform", "telegram");
+      if (activeTelegram?.account_key) {
+        query = query.eq("account_key", activeTelegram.account_key);
+      }
+    } else if (activeAccountKeys.length > 0) {
+      query = query.in("account_key", activeAccountKeys);
+    }
+
+    const { data, error: queryError } = await query;
 
     if (queryError) {
       setError(queryError.message);
@@ -72,12 +65,17 @@ export default function InboxExplorer() {
       setMessages(data || []);
     }
     setLoading(false);
-  }, []);
+  }, [
+    platformFilter,
+    activeGmail?.account_key,
+    activeTelegram?.account_key,
+    activeAccountKeys,
+  ]);
 
   useEffect(() => {
-    loadConnectedEmail();
+    setSelectedMessage(null);
     fetchMessages();
-  }, [loadConnectedEmail, fetchMessages]);
+  }, [fetchMessages]);
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -305,11 +303,11 @@ export default function InboxExplorer() {
                         <button
                           type="button"
                           aria-label="Open email in Gmail"
-                          title="Save your Gmail email in Settings → Connected Accounts first."
+                          title="Select a Gmail profile in the top Profile Switcher first."
                           onClick={(e) => {
                             e.stopPropagation();
                             setGmailNotice(
-                              "Save your Gmail email in Settings → Connected Accounts first."
+                              "Select or add a Gmail profile in the top Profile Switcher first."
                             );
                           }}
                           className="luna-focus neu-chip inline-flex items-center justify-center p-1.5"
@@ -425,7 +423,7 @@ export default function InboxExplorer() {
                         className="font-mono-code text-[11px]"
                         style={{ color: "var(--text-muted)" }}
                       >
-                        Save your Gmail email in Settings → Connected Accounts first.
+                        Select a Gmail profile first.
                       </span>
                     ))}
 

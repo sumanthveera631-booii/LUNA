@@ -56,26 +56,47 @@ def _score_message(row: dict, keywords: list[str]) -> int:
     return sum(2 for kw in keywords if kw in haystack)
 
 
-def _fetch_context_messages(question: str, platform_filter: str) -> tuple[list[dict], list[dict]]:
+def _apply_account_scope(
+    query,
+    account_key: str | None = None,
+    account_keys: list[str] | None = None,
+):
+    if account_key:
+        return query.eq("account_key", account_key)
+    if account_keys:
+        if len(account_keys) == 1:
+            return query.eq("account_key", account_keys[0])
+        return query.in_("account_key", account_keys)
+    return query
+
+
+def _fetch_context_messages(
+    question: str,
+    platform_filter: str,
+    account_key: str | None = None,
+    account_keys: list[str] | None = None,
+) -> tuple[list[dict], list[dict]]:
     if supabase is None:
         raise RuntimeError("Supabase client is not configured.")
 
     keywords = _extract_keywords(question)
-
-    recent_q = supabase.table("messages").select(
-        "id, platform, sender_name, sender_handle, title, ai_summary, category, subcategory, received_at, deadline, action_required"
+    cols = (
+        "id, platform, account_key, external_id, sender_name, sender_handle, "
+        "title, ai_summary, category, subcategory, received_at, deadline, action_required"
     )
+
+    recent_q = supabase.table("messages").select(cols)
     if platform_filter in {"gmail", "telegram"}:
         recent_q = recent_q.eq("platform", platform_filter)
+    recent_q = _apply_account_scope(recent_q, account_key, account_keys)
     recent_rows = (
         recent_q.order("received_at", desc=True).limit(120).execute().data or []
     )
 
-    imp_q = supabase.table("messages").select(
-        "id, platform, sender_name, sender_handle, title, ai_summary, category, subcategory, received_at, deadline, action_required"
-    )
+    imp_q = supabase.table("messages").select(cols)
     if platform_filter in {"gmail", "telegram"}:
         imp_q = imp_q.eq("platform", platform_filter)
+    imp_q = _apply_account_scope(imp_q, account_key, account_keys)
     imp_rows = (
         imp_q.or_("category.eq.IMPORTANT,action_required.eq.true")
         .order("received_at", desc=True)
@@ -128,13 +149,20 @@ def answer_user_question(
     question: str,
     platform_filter: str = "all",
     preferred_provider: str | None = None,
+    account_key: str | None = None,
+    account_keys: list[str] | None = None,
 ) -> dict:
-    """Answer a user query grounded on Supabase Gmail & Telegram messages."""
+    """Answer a user query grounded on profile-scoped Supabase messages."""
     clean_question = question.strip()
     if not clean_question:
         raise ValueError("Question cannot be empty.")
 
-    records, top_sources = _fetch_context_messages(clean_question, platform_filter)
+    records, top_sources = _fetch_context_messages(
+        clean_question,
+        platform_filter,
+        account_key=account_key,
+        account_keys=account_keys,
+    )
     user_prompt = (
         f"Platform Scope: {platform_filter}\n"
         f"<user_question>\n{clean_question}\n</user_question>\n\n"
@@ -153,6 +181,8 @@ def answer_user_question(
         {
             "id": row.get("id"),
             "platform": row.get("platform"),
+            "account_key": row.get("account_key"),
+            "external_id": row.get("external_id"),
             "sender_name": row.get("sender_name"),
             "title": row.get("title"),
             "category": row.get("category"),

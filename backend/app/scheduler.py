@@ -11,20 +11,23 @@ from app.connectors.gmail_client import (
     trash_gmail_message,
     triage_unread_emails,
 )
-from app.connectors.telegram_client import triage_telegram_dialogs
+from app.connectors.telegram_client import (
+    has_any_telegram_session,
+    triage_telegram_dialogs,
+)
 from app.db.supabase_client import supabase
 
 logger = logging.getLogger(__name__)
-
-BACKEND_DIR = Path(__file__).resolve().parents[1]
-SESSION_FILE = BACKEND_DIR / "luna_telegram.session"
 
 scheduler = AsyncIOScheduler()
 
 
 def has_telegram_session() -> bool:
-    """Return True if luna_telegram.session exists in cwd or backend dir."""
-    return os.path.exists("luna_telegram.session") or SESSION_FILE.exists()
+    """Return True if an active or legacy Telegram session exists."""
+    try:
+        return has_any_telegram_session()
+    except Exception:
+        return False
 
 
 def is_telegram_ready() -> bool:
@@ -207,7 +210,9 @@ def _run_commercial_cleanup_sync() -> dict:
 
         if days_elapsed >= retention_days:
             if platform == "gmail" and msg.get("external_id"):
-                trash_gmail_message(msg["external_id"])
+                trash_gmail_message(
+                    msg["external_id"], account_key=msg.get("account_key")
+                )
 
             supabase.table("messages").update(
                 {"deletion_status": "TRASHED", "reminder_stage": 90}

@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -11,19 +11,22 @@ from pydantic import BaseModel, Field
 from app.agent.chat_assistant import answer_user_question
 from app.config import CORS_ORIGINS, LUNA_API_SECRET
 from app.connectors.gmail_client import (
-    get_connected_gmail_profile,
+    add_or_reconnect_gmail_profile,
     get_latest_scan_status,
     get_system_stats,
     handle_cleanup_decision,
     handle_cleanup_restore,
+    migrate_legacy_gmail_token,
     run_historical_scan,
-    switch_gmail_account,
     triage_unread_emails,
 )
+from app.connectors.profile_manager import (
+    delete_profile,
+    list_profiles,
+    set_active_profile,
+)
 from app.connectors.telegram_client import (
-    disconnect_telegram_account,
     execute_approval_decision,
-    get_telegram_status,
     triage_telegram_dialogs,
 )
 from app.db.supabase_client import check_db_connection, supabase
@@ -45,7 +48,7 @@ async def lifespan(app: FastAPI):
         stop_scheduler()
 
 
-app = FastAPI(title="LUNA API", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="LUNA API", version="0.6.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -96,10 +99,13 @@ class ChatAskRequest(BaseModel):
     question: str
     platform: Literal["all", "gmail", "telegram"] = "all"
     provider: Literal["auto", "gemini", "groq"] = "auto"
+    account_key: str | None = None
+    account_keys: list[str] | None = None
 
 
-class SaveGmailEmailRequest(BaseModel):
-    email: str
+class ActivateProfileRequest(BaseModel):
+    platform: Literal["gmail", "telegram"]
+    account_key: str
 
 
 @app.get("/health")
@@ -112,9 +118,52 @@ def health_check():
     }
 
 
+@app.get("/api/profiles")
+def profiles_list():
+    """List saved Gmail and Telegram profiles and auto-migrate legacy token.json."""
+    try:
+        migrate_legacy_gmail_token()
+        return list_profiles()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/profiles/activate")
+def profiles_activate(payload: ActivateProfileRequest):
+    """Switch the active Gmail or Telegram profile."""
+    try:
+        return set_active_profile(payload.platform, payload.account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/profiles/gmail/add")
+async def profiles_gmail_add():
+    """Authenticate a new Gmail account via OAuth and activate its profile."""
+    try:
+        return await asyncio.to_thread(add_or_reconnect_gmail_profile)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/profiles/{platform}/{account_key:path}")
+def profiles_delete(
+    platform: Literal["gmail", "telegram"], account_key: str
+):
+    """Delete a saved Gmail or Telegram profile and its local credential file."""
+    try:
+        return delete_profile(platform, account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/triage/gmail")
 def trigger_gmail_triage(limit: int = 10):
-    """Classify unread Gmail messages without altering read or inbox state."""
+    """Classify unread Gmail messages for the active profile."""
     try:
         return triage_unread_emails(max_results=limit)
     except Exception as exc:
@@ -123,7 +172,7 @@ def trigger_gmail_triage(limit: int = 10):
 
 @app.post("/api/scan/gmail/historical")
 def trigger_historical_scan(batch_size: int = 25):
-    """Run or resume a paginated historical scan over Gmail INBOX."""
+    """Run or resume a paginated historical scan over the active Gmail INBOX."""
     try:
         return run_historical_scan(batch_size=batch_size)
     except Exception as exc:
@@ -165,17 +214,17 @@ def cleanup_restore(payload: CleanupRestoreRequest):
 
 
 @app.get("/api/stats")
-def stats():
-    """Return category counts, cleanup queue metrics, and scan failure stats."""
+def stats(account_key: list[str] | None = Query(default=None)):
+    """Return category counts, cleanup metrics, and scan failures scoped to account_key."""
     try:
-        return get_system_stats()
+        return get_system_stats(account_keys=account_key)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/triage/telegram")
 async def trigger_telegram_triage(limit: int = 15):
-    """Fetch unread Telegram dialogs, classify them, and stage approval proposals."""
+    """Fetch unread Telegram dialogs for the active profile and stage approvals."""
     try:
         return await triage_telegram_dialogs(limit=limit)
     except Exception as exc:
@@ -261,7 +310,7 @@ async def run_cleanup_now():
 
 @app.post("/api/chat/ask")
 async def ask_luna_chat(payload: ChatAskRequest):
-    """Answer natural-language questions over stored Gmail & Telegram messages."""
+    """Answer natural-language questions scoped to active Gmail/Telegram accounts."""
     try:
         preferred = None if payload.provider == "auto" else payload.provider
         return await asyncio.to_thread(
@@ -269,91 +318,10 @@ async def ask_luna_chat(payload: ChatAskRequest):
             payload.question,
             payload.platform,
             preferred,
+            payload.account_key,
+            payload.account_keys,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.get("/api/accounts/status")
-def accounts_status():
-    """Return connected Gmail profile, Telegram session status, and settings."""
-    if supabase is None:
-        raise HTTPException(status_code=500, detail="Supabase client is not configured.")
-    try:
-        settings_res = (
-            supabase.table("luna_settings")
-            .select("*")
-            .eq("id", 1)
-            .limit(1)
-            .execute()
-        )
-        return {
-            "gmail": get_connected_gmail_profile(),
-            "telegram": get_telegram_status(),
-            "settings": settings_res.data[0] if settings_res.data else {},
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/api/accounts/gmail/switch")
-async def accounts_gmail_switch():
-    """Clear token.json and launch OAuth flow for a different Gmail account."""
-    try:
-        return await asyncio.to_thread(switch_gmail_account)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/api/accounts/gmail/save-email")
-def accounts_gmail_save_email(payload: SaveGmailEmailRequest):
-    """Manually update active_gmail_email in luna_settings for ?authuser= links."""
-    if supabase is None:
-        raise HTTPException(status_code=500, detail="Supabase client is not configured.")
-    clean_email = payload.email.strip()
-    if not clean_email or "@" not in clean_email:
-        raise HTTPException(status_code=400, detail="Valid email address is required.")
-
-    try:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        res = (
-            supabase.table("luna_settings")
-            .upsert(
-                {
-                    "id": 1,
-                    "active_gmail_email": clean_email,
-                    "updated_at": now_iso,
-                }
-            )
-            .execute()
-        )
-        updated = res.data[0] if res.data else {
-            "id": 1,
-            "active_gmail_email": clean_email,
-            "updated_at": now_iso,
-        }
-        supabase.table("audit_logs").insert(
-            {
-                "platform": "gmail",
-                "action_type": "UPDATED_ACTIVE_GMAIL_EMAIL",
-                "action": "UPDATED_ACTIVE_GMAIL_EMAIL",
-                "target_summary": clean_email,
-                "reasoning": "Updated active_gmail_email for Gmail ?authuser= deep-links.",
-                "was_overridden": False,
-                "details": {"active_gmail_email": clean_email},
-            }
-        ).execute()
-        return updated
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/api/accounts/telegram/disconnect")
-def accounts_telegram_disconnect():
-    """Disconnect the local Telegram session and clear handle in settings."""
-    try:
-        return disconnect_telegram_account()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

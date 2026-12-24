@@ -17,8 +17,10 @@ import {
   Settings as SettingsIcon,
   Trash2,
 } from "lucide-react";
+import { ProfileSwitcher } from "./components/ProfileSwitcher.jsx";
 import { ThemeToggle } from "./components/ThemeToggle.jsx";
 import { ChatDrawer } from "./components/chat/ChatDrawer.jsx";
+import { ProfileProvider } from "./context/ProfileContext.jsx";
 import { apiRequest } from "./lib/api.js";
 import AuditLog from "./pages/AuditLog.jsx";
 import CleanupApprovals from "./pages/CleanupApprovals.jsx";
@@ -174,8 +176,9 @@ function ShellLayout() {
             </span>
           </div>
 
-          <div className="flex items-center gap-3">
-            <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
+          <div className="flex items-center gap-2.5">
+            <ProfileSwitcher />
+            <span className="luna-badge luna-badge-primary neu-chip font-mono-code hidden sm:inline-flex">
               <Activity className="h-3 w-3" />
               <span>{syncState.label}</span>
             </span>
@@ -240,7 +243,9 @@ function ShellLayout() {
 export default function App() {
   return (
     <BrowserRouter>
-      <ShellLayout />
+      <ProfileProvider>
+        <ShellLayout />
+      </ProfileProvider>
     </BrowserRouter>
   );
 }

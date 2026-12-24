@@ -133,8 +133,18 @@ LUNA runs an embedded `AsyncIOScheduler` inside FastAPI's `lifespan` with 4 back
 - **Circular Spreading Paint Reveal:** Theme switching captures the toggle button center coordinates and animates a `750ms` `cubic-bezier(0.22, 1, 0.36, 1)` circular `clip-path` via the View Transitions API (`document.startViewTransition`) with a Web Animations API overlay fallback and full `prefers-reduced-motion` support.
 - **Neumorphic Depth & Text Highlight Effects:** LUNA uses borderless Neumorphic surfaces differentiated solely by paired soft shadows (`.neu-card`, `.neu-inset`, `.neu-button`, `.neu-chip`, `.neu-progress`), smooth delayed card lifts (`320ms`, `60ms` delay), and subtle scale-up `.text-highlight` hovers across both themes while preserving keyboard focus rings and reduced-motion preferences.
 - **Dual-AI Chat Drawer:** A global bottom-right launcher opens a half-page slide-over drawer (`ChatDrawer`) backed by `POST /api/chat/ask`. Queries run grounded citation search over indexed Gmail and Telegram messages in Supabase via `ai_router.py`, automatically failing over between **Google Gemini** and **Groq (`openai/gpt-oss-120b`)** on rate limits, timeouts, or API errors.
-- **Direct Gmail Deep-Links:** Every Gmail message card, detail drawer header, and `ChatDrawer` source citation opens that exact email in Gmail in a new tab (`https://mail.google.com/mail/?authuser=<email>#all/<external_id>`), automatically using the active account configured in Settings (or `VITE_GMAIL_ACCOUNT_INDEX` as fallback).
-- **Switching Gmail & Telegram Accounts:** From **Settings → Connected Accounts**, users can switch the connected Gmail OAuth account, update `active_gmail_email` for `?authuser=` direct links without editing `.env`, or disconnect the local Telegram session before re-authenticating via `python -m app.connectors.telegram_client`.
+- **Direct Gmail Deep-Links:** Every Gmail message card, detail drawer header, and `ChatDrawer` source citation opens that exact email in Gmail in a new tab (`https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>`) scoped to the currently active Gmail profile.
+- **Instagram-Style Multi-Profile Switcher:** A global header `ProfileSwitcher` isolates Gmail (`backend/profiles/gmail/token_*.json`) and Telegram (`backend/profiles/telegram/tg_*.session`) accounts in `luna_profiles` and stamps `account_key` across `messages`, `approval_queue`, `audit_logs`, Overview stats, Inbox, Cleanup/Approvals, and Ask LUNA Chat.
+
+### Profile & Core API Endpoints
+
+- `GET /api/profiles` — list saved & active Gmail/Telegram profiles (auto-migrates legacy `token.json`)
+- `POST /api/profiles/activate` — switch active Gmail or Telegram profile (`{platform, account_key}`)
+- `POST /api/profiles/gmail/add` — authenticate and activate an additional Gmail account via OAuth
+- `DELETE /api/profiles/{platform}/{account_key}` — delete a saved profile and its local token/session file
+- `GET /api/stats?account_key=...` — category counts and cleanup metrics scoped to active profile(s)
+- `POST /api/chat/ask` — grounded Dual-AI Q&A scoped by `account_key` / `account_keys`
+- `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `POST /api/triage/telegram`, `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide`
 - **Mobile PWA:** Configured via `frontend/public/manifest.json` (`display: "standalone"`). Open LUNA in Chrome/Edge or iOS Safari and choose **Add to Home Screen / Install App**.
 
 ---

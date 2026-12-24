@@ -9,15 +9,20 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
 from app.agent.classifier import classify_message
+from app.connectors.profile_manager import (
+    BACKEND_DIR,
+    get_active_profile,
+    get_gmail_token_path,
+    register_profile,
+)
 from app.db.supabase_client import supabase
 
 logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-TOKEN_PATH = BACKEND_DIR / "token.json"
 CREDENTIALS_PATH = BACKEND_DIR / "credentials.json"
+LEGACY_TOKEN_PATH = BACKEND_DIR / "token.json"
 
 PRIMARY_CATEGORIES = (
     "IMPORTANT",
@@ -38,25 +43,102 @@ def _require_supabase():
     return supabase
 
 
-def get_gmail_service():
-    """Authenticate and return a Gmail API service client."""
-    credentials = None
-    if TOKEN_PATH.exists():
-        credentials = Credentials.from_authorized_user_file(
-            str(TOKEN_PATH), SCOPES
-        )
+def _resolve_token_path(token_ref: str) -> Path:
+    path = Path(token_ref)
+    return path if path.is_absolute() else BACKEND_DIR / path
 
+
+def migrate_legacy_gmail_token() -> dict | None:
+    """Migrate root backend/token.json into backend/profiles/gmail/ and luna_profiles."""
+    if not LEGACY_TOKEN_PATH.exists():
+        return None
+    if get_active_profile("gmail") is not None:
+        return None
+
+    credentials = Credentials.from_authorized_user_file(
+        str(LEGACY_TOKEN_PATH), SCOPES
+    )
     if credentials and credentials.expired and credentials.refresh_token:
         credentials.refresh(Request())
 
-    if not credentials or not credentials.valid:
-        flow = InstalledAppFlow.from_client_secrets_file(
-            str(CREDENTIALS_PATH), SCOPES
-        )
-        credentials = flow.run_local_server(port=0)
-        TOKEN_PATH.write_text(credentials.to_json(), encoding="utf-8")
+    service = build("gmail", "v1", credentials=credentials)
+    email = service.users().getProfile(userId="me").execute().get("emailAddress")
+    if not email:
+        return None
 
-    return build("gmail", "v1", credentials=credentials)
+    target_path = get_gmail_token_path(email)
+    target_path.write_text(credentials.to_json(), encoding="utf-8")
+    rel_ref = str(target_path.relative_to(BACKEND_DIR)).replace("\\", "/")
+    return register_profile("gmail", email, email, rel_ref, activate=True)
+
+
+def get_gmail_service(account_key: str | None = None):
+    """Return (Gmail API service, account_key) for the requested or active profile."""
+    profile = None
+    if account_key:
+        db = _require_supabase()
+        res = (
+            db.table("luna_profiles")
+            .select("*")
+            .eq("platform", "gmail")
+            .eq("account_key", account_key)
+            .limit(1)
+            .execute()
+        )
+        profile = res.data[0] if res.data else None
+    else:
+        profile = get_active_profile("gmail")
+        if profile is None and LEGACY_TOKEN_PATH.exists():
+            profile = migrate_legacy_gmail_token()
+
+    if not profile or not profile.get("token_ref"):
+        raise RuntimeError(
+            "No active Gmail profile connected. Add a Gmail account from the Profile Switcher."
+        )
+
+    token_path = _resolve_token_path(profile["token_ref"])
+    if not token_path.exists():
+        raise RuntimeError(
+            f"OAuth token missing for {profile['account_key']}. Reconnect via Profile Switcher."
+        )
+
+    credentials = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+    if credentials and credentials.expired and credentials.refresh_token:
+        credentials.refresh(Request())
+        token_path.write_text(credentials.to_json(), encoding="utf-8")
+
+    if not credentials or not credentials.valid:
+        raise RuntimeError(
+            f"OAuth credentials invalid for {profile['account_key']}. Reconnect via Profile Switcher."
+        )
+
+    return build("gmail", "v1", credentials=credentials), profile["account_key"]
+
+
+def add_or_reconnect_gmail_profile() -> dict:
+    """Launch Google OAuth flow, store isolated token file, and activate profile."""
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(CREDENTIALS_PATH), SCOPES
+    )
+    credentials = flow.run_local_server(port=0)
+    service = build("gmail", "v1", credentials=credentials)
+    email = service.users().getProfile(userId="me").execute().get("emailAddress")
+    if not email:
+        raise RuntimeError("Unable to retrieve Gmail emailAddress from profile.")
+
+    target_path = get_gmail_token_path(email)
+    target_path.write_text(credentials.to_json(), encoding="utf-8")
+    rel_ref = str(target_path.relative_to(BACKEND_DIR)).replace("\\", "/")
+    profile = register_profile("gmail", email, email, rel_ref, activate=True)
+
+    log_audit(
+        action_type="ADDED_GMAIL_PROFILE",
+        target_summary=email,
+        reasoning="Connected and activated Gmail profile via OAuth.",
+        account_key=email,
+        details={"email": email},
+    )
+    return {"status": "connected", "email": email, "profile": profile}
 
 
 def _fetch_label_map(service) -> dict[str, str]:
@@ -175,22 +257,25 @@ def _get_retention_days() -> int:
     return 90
 
 
-def get_existing_message(external_id: str) -> dict | None:
-    """Check whether a Gmail message external_id already exists in Supabase."""
+def get_existing_message(external_id: str, account_key: str) -> dict | None:
+    """Check whether (external_id, account_key) already exists in Supabase."""
     db = _require_supabase()
     res = (
         db.table("messages")
         .select("id, category")
         .eq("platform", "gmail")
         .eq("external_id", external_id)
+        .eq("account_key", account_key)
         .limit(1)
         .execute()
     )
     return res.data[0] if res.data else None
 
 
-def save_message(email_data: dict, decision: dict, retention_days: int) -> dict:
-    """Insert a classified message record into Supabase messages."""
+def save_message(
+    email_data: dict, decision: dict, retention_days: int, account_key: str
+) -> dict:
+    """Insert a classified Gmail message record stamped with account_key."""
     db = _require_supabase()
     now = datetime.now(timezone.utc)
     deletion_eligible = bool(decision.get("deletion_eligible", False))
@@ -199,6 +284,7 @@ def save_message(email_data: dict, decision: dict, retention_days: int) -> dict:
     payload = {
         "platform": "gmail",
         "source": "gmail",
+        "account_key": account_key,
         "external_id": email_data["external_id"],
         "sender_name": email_data["sender_name"],
         "sender_handle": email_data["sender_handle"],
@@ -310,6 +396,7 @@ def log_audit(
     action_type: str,
     target_summary: str,
     reasoning: str,
+    account_key: str | None = None,
     message_id: str | None = None,
     confidence: float | None = None,
     was_overridden: bool = False,
@@ -319,6 +406,7 @@ def log_audit(
     db = _require_supabase()
     payload = {
         "platform": "gmail",
+        "account_key": account_key,
         "action_type": action_type,
         "action": action_type,
         "target_summary": target_summary[:255] if target_summary else "Email",
@@ -335,12 +423,13 @@ def log_audit(
 def _classify_and_store_message(
     service,
     gmail_id: str,
+    account_key: str,
     label_cache: dict[str, str],
     retention_days: int,
     audit_action: str,
 ) -> tuple[str, bool]:
     """Process one Gmail message; returns (category, skipped)."""
-    if get_existing_message(gmail_id):
+    if get_existing_message(gmail_id, account_key):
         return "", True
 
     email_data = extract_email_data(service, gmail_id)
@@ -348,13 +437,14 @@ def _classify_and_store_message(
     applied_labels = apply_classification_labels(
         service, gmail_id, decision, label_cache
     )
-    record = save_message(email_data, decision, retention_days)
+    record = save_message(email_data, decision, retention_days, account_key)
     create_reminder_if_needed(record["id"], decision)
 
     log_audit(
         action_type=audit_action,
         target_summary=decision.get("ai_summary") or email_data["title"],
         reasoning=decision.get("reasoning", ""),
+        account_key=account_key,
         message_id=record["id"],
         confidence=decision.get("confidence"),
         details={
@@ -369,11 +459,11 @@ def _classify_and_store_message(
 
 
 def triage_unread_emails(max_results: int = 10) -> dict:
-    """Classify unread inbox emails without altering read or inbox state."""
+    """Classify unread inbox emails for the active Gmail profile."""
     if not 1 <= max_results <= 100:
         raise ValueError("max_results must be between 1 and 100.")
 
-    service = get_gmail_service()
+    service, account_key = get_gmail_service()
     label_cache = _fetch_label_map(service)
     retention_days = _get_retention_days()
 
@@ -385,6 +475,7 @@ def triage_unread_emails(max_results: int = 10) -> dict:
     )
 
     counts = {
+        "account_key": account_key,
         "processed": 0,
         "skipped": 0,
         "failed": 0,
@@ -396,7 +487,12 @@ def triage_unread_emails(max_results: int = 10) -> dict:
         gmail_id = msg_ref["id"]
         try:
             category, skipped = _classify_and_store_message(
-                service, gmail_id, label_cache, retention_days, "TRIAGED_UNREAD"
+                service,
+                gmail_id,
+                account_key,
+                label_cache,
+                retention_days,
+                "TRIAGED_UNREAD",
             )
             counts["processed"] += 1
             if skipped:
@@ -451,12 +547,12 @@ def _get_or_create_scan_job() -> dict:
 
 
 def run_historical_scan(batch_size: int = 25) -> dict:
-    """Scan a batch of all inbox emails with persistent scan_jobs checkpoints."""
+    """Scan a batch of inbox emails for the active Gmail profile."""
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size must be between 1 and 100.")
 
     db = _require_supabase()
-    service = get_gmail_service()
+    service, account_key = get_gmail_service()
     label_cache = _fetch_label_map(service)
     retention_days = _get_retention_days()
     job = _get_or_create_scan_job()
@@ -493,6 +589,7 @@ def run_historical_scan(batch_size: int = 25) -> dict:
             _, skipped = _classify_and_store_message(
                 service,
                 gmail_id,
+                account_key,
                 label_cache,
                 retention_days,
                 "HISTORICAL_CLASSIFIED",
@@ -509,6 +606,7 @@ def run_historical_scan(batch_size: int = 25) -> dict:
                 action_type="SCAN_ERROR",
                 target_summary=f"Failed message {gmail_id}",
                 reasoning=str(exc),
+                account_key=account_key,
                 details={"external_id": gmail_id},
             )
 
@@ -528,6 +626,7 @@ def run_historical_scan(batch_size: int = 25) -> dict:
 
     return {
         "job_id": job["id"],
+        "account_key": account_key,
         "status": new_status,
         "has_more": bool(next_page_token),
         "batch": {
@@ -541,9 +640,9 @@ def run_historical_scan(batch_size: int = 25) -> dict:
     }
 
 
-def trash_gmail_message(external_id: str) -> dict:
+def trash_gmail_message(external_id: str, account_key: str | None = None) -> dict:
     """Move a Gmail message to Trash (reversible; never permanently deletes)."""
-    service = get_gmail_service()
+    service, _ = get_gmail_service(account_key=account_key)
     return (
         service.users()
         .messages()
@@ -552,9 +651,9 @@ def trash_gmail_message(external_id: str) -> dict:
     )
 
 
-def restore_gmail_message(external_id: str) -> dict:
+def restore_gmail_message(external_id: str, account_key: str | None = None) -> dict:
     """Restore a Gmail message from Trash back to the mailbox."""
-    service = get_gmail_service()
+    service, _ = get_gmail_service(account_key=account_key)
     return (
         service.users()
         .messages()
@@ -591,10 +690,11 @@ def handle_cleanup_decision(message_id: str, action: str) -> dict:
         raise LookupError(f"Message {message_id} not found.")
 
     msg = res.data[0]
+    account_key = msg.get("account_key")
 
     if action == "APPROVE":
         if msg.get("platform") == "gmail" and msg.get("external_id"):
-            trash_gmail_message(msg["external_id"])
+            trash_gmail_message(msg["external_id"], account_key=account_key)
         updates = {
             "deletion_status": "TRASHED",
             "deletion_eligible": False,
@@ -634,6 +734,7 @@ def handle_cleanup_decision(message_id: str, action: str) -> dict:
         action_type=audit_action,
         target_summary=msg.get("ai_summary") or msg.get("title", "Email"),
         reasoning=reason,
+        account_key=account_key,
         message_id=message_id,
         was_overridden=was_overridden,
         details={"action": action, "external_id": msg.get("external_id")},
@@ -655,8 +756,9 @@ def handle_cleanup_restore(message_id: str) -> dict:
         raise LookupError(f"Message {message_id} not found.")
 
     msg = res.data[0]
+    account_key = msg.get("account_key")
     if msg.get("platform") == "gmail" and msg.get("external_id"):
-        restore_gmail_message(msg["external_id"])
+        restore_gmail_message(msg["external_id"], account_key=account_key)
 
     updates = {
         "deletion_status": "RESTORED",
@@ -674,6 +776,7 @@ def handle_cleanup_restore(message_id: str) -> dict:
         action_type="CLEANUP_RESTORED",
         target_summary=msg.get("ai_summary") or msg.get("title", "Email"),
         reasoning="User restored trashed message from Gmail Trash.",
+        account_key=account_key,
         message_id=message_id,
         was_overridden=True,
         details={"external_id": msg.get("external_id")},
@@ -681,52 +784,42 @@ def handle_cleanup_restore(message_id: str) -> dict:
     return updated.data[0] if updated.data else {"id": message_id, **updates}
 
 
-def get_system_stats() -> dict:
-    """Aggregate category counts and cleanup queue metrics via exact SQL count queries."""
+def _count_messages(
+    account_keys: list[str] | None = None,
+    **filters,
+) -> int:
     db = _require_supabase()
-    total_messages = (
-        db.table("messages")
-        .select("id", count="exact", head=True)
-        .execute()
-        .count
-        or 0
-    )
+    q = db.table("messages").select("id", count="exact", head=True)
+    if account_keys:
+        if len(account_keys) == 1:
+            q = q.eq("account_key", account_keys[0])
+        else:
+            q = q.in_("account_key", account_keys)
+    for col, val in filters.items():
+        if col == "deletion_scheduled_not_null" and val:
+            q = q.not_.is_("deletion_scheduled_at", "null")
+        else:
+            q = q.eq(col, val)
+    return q.execute().count or 0
 
-    category_counts = {}
-    for cat in PRIMARY_CATEGORIES:
-        category_counts[cat] = (
-            db.table("messages")
-            .select("id", count="exact", head=True)
-            .eq("category", cat)
-            .execute()
-            .count
-            or 0
-        )
 
-    pending_deletions = (
-        db.table("messages")
-        .select("id", count="exact", head=True)
-        .eq("deletion_status", "PENDING_REVIEW")
-        .execute()
-        .count
-        or 0
+def get_system_stats(account_keys: list[str] | None = None) -> dict:
+    """Aggregate category counts and cleanup queue metrics scoped to active accounts."""
+    total_messages = _count_messages(account_keys=account_keys)
+    category_counts = {
+        cat: _count_messages(account_keys=account_keys, category=cat)
+        for cat in PRIMARY_CATEGORIES
+    }
+    pending_deletions = _count_messages(
+        account_keys=account_keys, deletion_status="PENDING_REVIEW"
     )
-    scheduled_cleanups = (
-        db.table("messages")
-        .select("id", count="exact", head=True)
-        .eq("deletion_status", "PENDING_REVIEW")
-        .not_.is_("deletion_scheduled_at", "null")
-        .execute()
-        .count
-        or 0
+    scheduled_cleanups = _count_messages(
+        account_keys=account_keys,
+        deletion_status="PENDING_REVIEW",
+        deletion_scheduled_not_null=True,
     )
-    trashed_count = (
-        db.table("messages")
-        .select("id", count="exact", head=True)
-        .eq("deletion_status", "TRASHED")
-        .execute()
-        .count
-        or 0
+    trashed_count = _count_messages(
+        account_keys=account_keys, deletion_status="TRASHED"
     )
 
     latest_scan = get_latest_scan_status()
@@ -741,68 +834,3 @@ def get_system_stats() -> dict:
         "scan_failures": scan_failures,
         "latest_scan": latest_scan,
     }
-
-
-def get_connected_gmail_profile() -> dict:
-    """Return connection status and emailAddress for the active token.json."""
-    if not TOKEN_PATH.exists():
-        return {"connected": False, "email": None}
-
-    try:
-        credentials = Credentials.from_authorized_user_file(
-            str(TOKEN_PATH), SCOPES
-        )
-        if credentials and credentials.expired and credentials.refresh_token:
-            credentials.refresh(Request())
-            TOKEN_PATH.write_text(credentials.to_json(), encoding="utf-8")
-
-        if not credentials or not credentials.valid:
-            return {"connected": False, "email": None}
-
-        service = build("gmail", "v1", credentials=credentials)
-        profile = service.users().getProfile(userId="me").execute()
-        email = profile.get("emailAddress")
-        if email and supabase is not None:
-            supabase.table("luna_settings").upsert(
-                {
-                    "id": 1,
-                    "active_gmail_email": email,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-            ).execute()
-        return {"connected": True, "email": email}
-    except Exception:
-        return {"connected": False, "email": None}
-
-
-def switch_gmail_account() -> dict:
-    """Reset token.json, run OAuth for a new Gmail account, and persist it."""
-    db = _require_supabase()
-    TOKEN_PATH.unlink(missing_ok=True)
-
-    flow = InstalledAppFlow.from_client_secrets_file(
-        str(CREDENTIALS_PATH), SCOPES
-    )
-    credentials = flow.run_local_server(port=0)
-    TOKEN_PATH.write_text(credentials.to_json(), encoding="utf-8")
-
-    service = build("gmail", "v1", credentials=credentials)
-    profile = service.users().getProfile(userId="me").execute()
-    email = profile.get("emailAddress")
-
-    db.table("luna_settings").upsert(
-        {
-            "id": 1,
-            "active_gmail_email": email,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-    ).execute()
-
-    log_audit(
-        action_type="SWITCHED_GMAIL_ACCOUNT",
-        target_summary=email or "Gmail account",
-        reasoning="User switched connected Gmail OAuth account from Settings.",
-        details={"email": email},
-    )
-    return {"status": "connected", "email": email}
-

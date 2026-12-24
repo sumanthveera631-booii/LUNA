@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Radio, RefreshCw } from "lucide-react";
+import { useProfiles } from "../context/ProfileContext.jsx";
 import { formatShortDate } from "../lib/categories.js";
 import { supabase } from "../lib/supabase.js";
 
 export default function AuditLog() {
+  const { activeAccountKeys } = useProfiles();
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [realtimeActive, setRealtimeActive] = useState(false);
@@ -18,16 +20,26 @@ export default function AuditLog() {
 
     setLoading(true);
     setError("");
-    const { data, error: queryError } = await supabase
+    let query = supabase
       .from("audit_logs")
       .select("*")
       .order("created_at", { ascending: false })
       .limit(100);
 
+    if (activeAccountKeys.length > 0) {
+      const orFilters = [
+        ...activeAccountKeys.map((k) => `account_key.eq.${k}`),
+        "account_key.is.null",
+      ];
+      query = query.or(orFilters.join(","));
+    }
+
+    const { data, error: queryError } = await query;
+
     if (queryError) setError(queryError.message);
     else setLogs(data || []);
     setLoading(false);
-  }, []);
+  }, [activeAccountKeys]);
 
   useEffect(() => {
     fetchLogs();
@@ -39,9 +51,16 @@ export default function AuditLog() {
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "audit_logs" },
         (payload) => {
-          if (payload?.new) {
-            setLogs((prev) => [payload.new, ...prev.slice(0, 99)]);
+          const entry = payload?.new;
+          if (!entry) return;
+          if (
+            activeAccountKeys.length > 0 &&
+            entry.account_key &&
+            !activeAccountKeys.includes(entry.account_key)
+          ) {
+            return;
           }
+          setLogs((prev) => [entry, ...prev.slice(0, 99)]);
         }
       )
       .subscribe((status) => {
@@ -51,7 +70,7 @@ export default function AuditLog() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [fetchLogs]);
+  }, [fetchLogs, activeAccountKeys]);
 
   return (
     <div className="space-y-5">

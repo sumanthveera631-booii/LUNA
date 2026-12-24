@@ -8,10 +8,12 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
+import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
 import { CATEGORIES, formatShortDate } from "../lib/categories.js";
 
 export default function Overview() {
+  const { activeAccountKeys, activeGmail, activeTelegram } = useProfiles();
   const [stats, setStats] = useState(null);
   const [scanStatus, setScanStatus] = useState(null);
   const [schedulerStatus, setSchedulerStatus] = useState(null);
@@ -24,8 +26,14 @@ export default function Overview() {
     setLoading(true);
     setError("");
     try {
+      const qs =
+        activeAccountKeys.length > 0
+          ? `?${activeAccountKeys
+              .map((k) => `account_key=${encodeURIComponent(k)}`)
+              .join("&")}`
+          : "";
       const [statsRes, scanRes, schedRes] = await Promise.all([
-        apiRequest("/api/stats"),
+        apiRequest(`/api/stats${qs}`),
         apiRequest("/api/scan/status"),
         apiRequest("/api/scheduler/status"),
       ]);
@@ -37,11 +45,11 @@ export default function Overview() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeAccountKeys]);
 
   useEffect(() => {
     loadData();
-  }, [loadData]);
+  }, [loadData, activeGmail?.account_key, activeTelegram?.account_key]);
 
   const handleHistoricalScan = async () => {
     setScanning(true);

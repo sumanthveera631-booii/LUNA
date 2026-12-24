@@ -9,10 +9,10 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { useProfiles } from "../../context/ProfileContext.jsx";
 import { apiRequest } from "../../lib/api.js";
 import { formatShortDate } from "../../lib/categories.js";
 import { getMessageUrl } from "../../lib/messageLinks.js";
-import { supabase } from "../../lib/supabase.js";
 
 const STARTER_PROMPTS = [
   "Any job or internship offer letters?",
@@ -34,48 +34,17 @@ const PROVIDERS = [
 ];
 
 export function ChatDrawer() {
+  const { activeGmail, activeTelegram, activeAccountKeys } = useProfiles();
+  const connectedEmail = activeGmail?.account_key || null;
+
   const [isOpen, setIsOpen] = useState(false);
   const [platform, setPlatform] = useState("all");
   const [provider, setProvider] = useState("auto");
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState([]);
-  const [connectedEmail, setConnectedEmail] = useState(null);
   const [gmailNotice, setGmailNotice] = useState("");
   const endRef = useRef(null);
-
-  useEffect(() => {
-    let active = true;
-    async function loadConnectedEmail() {
-      try {
-        const acct = await apiRequest("/api/accounts/status");
-        const liveEmail =
-          acct?.gmail?.email || acct?.settings?.active_gmail_email || "";
-        if (active && liveEmail) {
-          setConnectedEmail(liveEmail);
-          return;
-        }
-      } catch {
-        // Fall back to Supabase luna_settings when backend is unreachable.
-      }
-
-      if (supabase) {
-        const { data } = await supabase
-          .from("luna_settings")
-          .select("active_gmail_email")
-          .eq("id", 1)
-          .limit(1);
-        if (active && data?.[0]?.active_gmail_email) {
-          setConnectedEmail(data[0].active_gmail_email);
-        }
-      }
-    }
-
-    loadConnectedEmail();
-    return () => {
-      active = false;
-    };
-  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -97,33 +66,27 @@ export function ChatDrawer() {
     setLoading(true);
 
     try {
+      const scopedAccountKey =
+        platform === "gmail"
+          ? activeGmail?.account_key || null
+          : platform === "telegram"
+            ? activeTelegram?.account_key || null
+            : null;
+      const scopedAccountKeys =
+        platform === "all" && activeAccountKeys.length > 0
+          ? activeAccountKeys
+          : null;
+
       const res = await apiRequest("/api/chat/ask", {
         method: "POST",
         body: JSON.stringify({
           question,
           platform,
           provider,
+          account_key: scopedAccountKey,
+          account_keys: scopedAccountKeys,
         }),
       });
-      let sources = res.sources || [];
-      const missingExternalIds = sources
-        .filter((s) => s.platform === "gmail" && !s.external_id && s.id)
-        .map((s) => s.id);
-      if (missingExternalIds.length > 0 && supabase) {
-        const { data: extRows } = await supabase
-          .from("messages")
-          .select("id, external_id")
-          .in("id", missingExternalIds);
-        if (extRows?.length) {
-          const extMap = Object.fromEntries(
-            extRows.map((row) => [row.id, row.external_id])
-          );
-          sources = sources.map((src) => ({
-            ...src,
-            external_id: src.external_id || extMap[src.id],
-          }));
-        }
-      }
       setMessages((prev) => [
         ...prev,
         {
@@ -132,7 +95,7 @@ export function ChatDrawer() {
           text: res.answer,
           providerUsed: res.provider_used,
           fallbackUsed: Boolean(res.fallback_used),
-          sources,
+          sources: res.sources || [],
         },
       ]);
     } catch (err) {
@@ -382,7 +345,7 @@ export function ChatDrawer() {
                                       type="button"
                                       onClick={() =>
                                         setGmailNotice(
-                                          "Save your Gmail email in Settings → Connected Accounts first."
+                                          "Select a Gmail profile in the top Profile Switcher first."
                                         )
                                       }
                                       className="luna-focus neu-inset block w-full rounded-xl p-2.5 text-left text-[11px]"

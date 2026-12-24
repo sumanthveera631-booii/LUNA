@@ -7,6 +7,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
 import { formatShortDate } from "../lib/categories.js";
 import { supabase } from "../lib/supabase.js";
@@ -19,6 +20,7 @@ function computeDaysElapsed(row) {
 }
 
 export default function CleanupApprovals() {
+  const { activeGmail, activeTelegram, activeAccountKeys } = useProfiles();
   const [commercialRows, setCommercialRows] = useState([]);
   const [approvalRows, setApprovalRows] = useState([]);
   const [retentionDays, setRetentionDays] = useState(90);
@@ -36,18 +38,33 @@ export default function CleanupApprovals() {
 
     setLoading(true);
     setError("");
+
+    let commercialQuery = supabase
+      .from("messages")
+      .select("*")
+      .eq("category", "COMMERCIAL")
+      .order("created_at", { ascending: true })
+      .limit(150);
+
+    if (activeGmail?.account_key) {
+      commercialQuery = commercialQuery.eq("account_key", activeGmail.account_key);
+    } else if (activeAccountKeys.length > 0) {
+      commercialQuery = commercialQuery.in("account_key", activeAccountKeys);
+    }
+
+    let approvalQuery = supabase
+      .from("approval_queue")
+      .select("*")
+      .eq("status", "PENDING")
+      .order("created_at", { ascending: false });
+
+    if (activeTelegram?.account_key) {
+      approvalQuery = approvalQuery.eq("account_key", activeTelegram.account_key);
+    }
+
     const [msgRes, appRes, setRes] = await Promise.all([
-      supabase
-        .from("messages")
-        .select("*")
-        .eq("category", "COMMERCIAL")
-        .order("created_at", { ascending: true })
-        .limit(150),
-      supabase
-        .from("approval_queue")
-        .select("*")
-        .eq("status", "PENDING")
-        .order("created_at", { ascending: false }),
+      commercialQuery,
+      approvalQuery,
       supabase.from("luna_settings").select("*").eq("id", 1).limit(1),
     ]);
 
@@ -63,7 +80,7 @@ export default function CleanupApprovals() {
 
     setSelectedIds([]);
     setLoading(false);
-  }, []);
+  }, [activeGmail?.account_key, activeTelegram?.account_key, activeAccountKeys]);
 
   useEffect(() => {
     loadQueues();

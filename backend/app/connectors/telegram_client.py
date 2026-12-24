@@ -1,16 +1,21 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 
 from telethon import TelegramClient
 
 from app.agent.classifier import classify_message
 from app.config import TELEGRAM_API_HASH, TELEGRAM_API_ID
+from app.connectors.profile_manager import (
+    BACKEND_DIR,
+    get_active_profile,
+    get_telegram_session_path,
+    register_profile,
+)
 from app.db.supabase_client import supabase
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
-SESSION_PATH = str(BACKEND_DIR / "luna_telegram")
-SESSION_FILE = BACKEND_DIR / "luna_telegram.session"
+LEGACY_SESSION_FILE = BACKEND_DIR / "luna_telegram.session"
 
 PRIORITY_TO_URGENCY = {"HIGH": 5, "MEDIUM": 3, "LOW": 1}
 
@@ -33,10 +38,50 @@ def _parse_api_credentials() -> tuple[int, str]:
         raise RuntimeError("TELEGRAM_API_ID must be a valid integer.") from exc
 
 
-async def get_telegram_client() -> TelegramClient:
-    """Connect to an authorized Telethon session without interactive prompts."""
+def _resolve_session_file(account_key: str | None = None) -> tuple[dict | None, Path]:
+    profile = None
+    if account_key:
+        db = _require_supabase()
+        res = (
+            db.table("luna_profiles")
+            .select("*")
+            .eq("platform", "telegram")
+            .eq("account_key", account_key)
+            .limit(1)
+            .execute()
+        )
+        profile = res.data[0] if res.data else None
+    else:
+        profile = get_active_profile("telegram")
+
+    if profile and profile.get("token_ref"):
+        path = Path(profile["token_ref"])
+        return profile, path if path.is_absolute() else BACKEND_DIR / path
+
+    return None, LEGACY_SESSION_FILE
+
+
+def has_any_telegram_session() -> bool:
+    """Return True if an active Telegram profile session or legacy session exists."""
+    _, session_file = _resolve_session_file()
+    return session_file.exists()
+
+
+async def get_telegram_client(
+    account_key: str | None = None,
+) -> tuple[TelegramClient, str]:
+    """Connect to an authorized Telethon session and auto-register legacy sessions."""
     api_id, api_hash = _parse_api_credentials()
-    client = TelegramClient(SESSION_PATH, api_id, api_hash)
+    profile, session_file = await asyncio.to_thread(_resolve_session_file, account_key)
+
+    if not session_file.exists():
+        raise RuntimeError(
+            "Telegram session is not authorized. "
+            "Run 'python -m app.connectors.telegram_client' once for phone/code login."
+        )
+
+    session_arg = str(session_file.with_suffix(""))
+    client = TelegramClient(session_arg, api_id, api_hash)
     await client.connect()
 
     if not await client.is_user_authorized():
@@ -45,7 +90,32 @@ async def get_telegram_client() -> TelegramClient:
             "Telegram session is not authorized. "
             "Run 'python -m app.connectors.telegram_client' once for phone/code login."
         )
-    return client
+
+    me = await client.get_me()
+    resolved_key = str(me.id)
+    display_name = (
+        f"{me.first_name or ''} {me.last_name or ''}".strip()
+        or me.username
+        or resolved_key
+    )
+
+    if profile is None and session_file == LEGACY_SESSION_FILE:
+        target_session = get_telegram_session_path(resolved_key)
+        await client.disconnect()
+        shutil.copy2(LEGACY_SESSION_FILE, target_session)
+        rel_ref = str(target_session.relative_to(BACKEND_DIR)).replace("\\", "/")
+        await asyncio.to_thread(
+            register_profile,
+            "telegram",
+            resolved_key,
+            display_name,
+            rel_ref,
+            True,
+        )
+        client = TelegramClient(str(target_session.with_suffix("")), api_id, api_hash)
+        await client.connect()
+
+    return client, resolved_key
 
 
 def _get_retention_days() -> int:
@@ -62,26 +132,55 @@ def _get_retention_days() -> int:
     return 90
 
 
-def _tg_message_exists(external_id: str) -> bool:
+def _tg_message_exists(external_id: str, account_key: str) -> bool:
     db = _require_supabase()
     existing = (
         db.table("messages")
         .select("id")
+        .eq("platform", "telegram")
         .eq("external_id", external_id)
+        .eq("account_key", account_key)
         .limit(1)
         .execute()
     )
     return bool(existing.data)
 
 
+def _log_tg_audit(
+    action_type: str,
+    target_summary: str,
+    reasoning: str,
+    account_key: str | None = None,
+    message_id: str | None = None,
+    confidence: float | None = None,
+    was_overridden: bool = False,
+    details: dict | None = None,
+) -> None:
+    db = _require_supabase()
+    payload = {
+        "platform": "telegram",
+        "account_key": account_key,
+        "action_type": action_type,
+        "action": action_type,
+        "target_summary": target_summary[:255] if target_summary else "Telegram",
+        "reasoning": reasoning or "Processed by LUNA",
+        "confidence": confidence,
+        "was_overridden": was_overridden,
+        "details": details or {},
+    }
+    if message_id is not None:
+        payload["message_id"] = message_id
+    db.table("audit_logs").insert(payload).execute()
+
+
 def _persist_telegram_triage(
     normalized: dict,
     decision: dict,
+    account_key: str,
     dialog_id: str,
     is_group: bool,
     retention_days: int,
 ) -> tuple[bool, bool]:
-    """Persist Telegram message, optional reminder/approval_queue, and audit log synchronously."""
     db = _require_supabase()
     primary = decision["primary_category"]
     priority = decision.get("suggested_priority", "LOW")
@@ -97,6 +196,7 @@ def _persist_telegram_triage(
             {
                 "platform": "telegram",
                 "source": "telegram",
+                "account_key": account_key,
                 "external_id": external_id,
                 "sender_name": title,
                 "sender_handle": dialog_id,
@@ -156,6 +256,7 @@ def _persist_telegram_triage(
         db.table("approval_queue").insert(
             {
                 "platform": "telegram",
+                "account_key": account_key,
                 "target_id": dialog_id,
                 "target_name": title,
                 "proposed_action": proposed_action,
@@ -169,6 +270,7 @@ def _persist_telegram_triage(
         db.table("approval_queue").insert(
             {
                 "platform": "telegram",
+                "account_key": account_key,
                 "target_id": dialog_id,
                 "target_name": title,
                 "proposed_action": "REVIEW_SUSPICIOUS",
@@ -183,6 +285,7 @@ def _persist_telegram_triage(
         action_type=f"TG_TRIAGED_{primary}",
         target_summary=decision.get("ai_summary") or title,
         reasoning=decision.get("reasoning", ""),
+        account_key=account_key,
         message_id=message_id,
         confidence=decision.get("confidence"),
         details={
@@ -226,6 +329,7 @@ def _finalize_approval_item(
         action_type=action_type,
         target_summary=item.get("target_name", "Telegram dialog"),
         reasoning=reasoning,
+        account_key=item.get("account_key"),
         was_overridden=was_overridden,
         details={
             "approval_id": approval_id,
@@ -236,41 +340,17 @@ def _finalize_approval_item(
     return updated.data[0] if updated.data else {"id": approval_id, "status": status}
 
 
-def _log_tg_audit(
-    action_type: str,
-    target_summary: str,
-    reasoning: str,
-    message_id: str | None = None,
-    confidence: float | None = None,
-    was_overridden: bool = False,
-    details: dict | None = None,
-) -> None:
-    db = _require_supabase()
-    payload = {
-        "platform": "telegram",
-        "action_type": action_type,
-        "action": action_type,
-        "target_summary": target_summary[:255] if target_summary else "Telegram",
-        "reasoning": reasoning or "Processed by LUNA",
-        "confidence": confidence,
-        "was_overridden": was_overridden,
-        "details": details or {},
-    }
-    if message_id is not None:
-        payload["message_id"] = message_id
-    db.table("audit_logs").insert(payload).execute()
-
-
 async def triage_telegram_dialogs(limit: int = 15) -> dict:
-    """Classify unread Telegram dialogs and stage commercial/suspicious approvals."""
+    """Classify unread Telegram dialogs for the active Telegram profile."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100.")
 
     _require_supabase()
-    client = await get_telegram_client()
+    client, account_key = await get_telegram_client()
     retention_days = await asyncio.to_thread(_get_retention_days)
 
     counts = {
+        "account_key": account_key,
         "processed": 0,
         "queued_for_approval": 0,
         "important": 0,
@@ -287,7 +367,7 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
             last_msg_id = dialog.message.id if dialog.message else 0
             external_id = f"tg_{dialog.id}_{last_msg_id}"
 
-            if await asyncio.to_thread(_tg_message_exists, external_id):
+            if await asyncio.to_thread(_tg_message_exists, external_id, account_key):
                 counts["skipped"] += 1
                 continue
 
@@ -335,6 +415,7 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
                 _persist_telegram_triage,
                 normalized,
                 decision,
+                account_key,
                 str(dialog.id),
                 is_group,
                 retention_days,
@@ -369,7 +450,9 @@ async def execute_approval_decision(approval_id: str, action: str) -> dict:
 
     if action == "APPROVE":
         if item.get("proposed_action") == "EXIT_GROUP":
-            client = await get_telegram_client()
+            client, _ = await get_telegram_client(
+                account_key=item.get("account_key")
+            )
             try:
                 await client.delete_dialog(int(item["target_id"]))
             finally:
@@ -388,44 +471,31 @@ async def execute_approval_decision(approval_id: str, action: str) -> dict:
     raise ValueError(f"Unsupported approval action: {action}")
 
 
-def get_telegram_status() -> dict:
-    """Return whether luna_telegram.session exists."""
-    cwd_session = Path("luna_telegram.session")
-    connected = SESSION_FILE.exists() or cwd_session.exists()
-    return {
-        "connected": connected,
-        "session_file": "luna_telegram.session",
-    }
+async def _authorize_session() -> None:
+    api_id, api_hash = _parse_api_credentials()
+    temp_session = BACKEND_DIR / "profiles" / "telegram" / "_pending_login"
+    temp_session.parent.mkdir(parents=True, exist_ok=True)
+    async with TelegramClient(str(temp_session), api_id, api_hash) as client:
+        me = await client.get_me()
+        account_key = str(me.id)
+        display_name = (
+            f"{me.first_name or ''} {me.last_name or ''}".strip()
+            or me.username
+            or account_key
+        )
 
+    target_file = get_telegram_session_path(account_key)
+    pending_file = Path(f"{temp_session}.session")
+    if pending_file.exists():
+        shutil.move(str(pending_file), str(target_file))
 
-def disconnect_telegram_account() -> dict:
-    """Remove luna_telegram.session and clear active_telegram_handle."""
-    db = _require_supabase()
-    SESSION_FILE.unlink(missing_ok=True)
-    Path("luna_telegram.session").unlink(missing_ok=True)
-
-    db.table("luna_settings").upsert(
-        {
-            "id": 1,
-            "active_telegram_handle": None,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-    ).execute()
-
-    _log_tg_audit(
-        action_type="DISCONNECTED_TELEGRAM_ACCOUNT",
-        target_summary="Telegram session disconnected",
-        reasoning="User disconnected Telegram session from Settings.",
-        details={"session_file": "luna_telegram.session"},
+    rel_ref = str(target_file.relative_to(BACKEND_DIR)).replace("\\", "/")
+    register_profile("telegram", account_key, display_name, rel_ref, activate=True)
+    print(
+        f"Telegram profile authorized for {display_name} (id={account_key}). "
+        f"Saved to {rel_ref}"
     )
-    return {"status": "disconnected"}
 
 
 if __name__ == "__main__":
-    api_id, api_hash = _parse_api_credentials()
-    with TelegramClient(SESSION_PATH, api_id, api_hash) as client:
-        me = client.get_me()
-        print(
-            f"Telegram session authorized for {me.first_name} (id={me.id}). "
-            f"Saved to {SESSION_PATH}.session"
-        )
+    asyncio.run(_authorize_session())
