@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import {
   BrowserRouter,
+  Link,
   Navigate,
   Route,
   Routes,
@@ -15,13 +16,12 @@ import { ThemeToggle } from "./components/ThemeToggle.jsx";
 import { UndoToast } from "./components/UndoToast.jsx";
 import { LunaDataProvider, useLunaData } from "./context/LunaDataContext.jsx";
 import { ProfileProvider, useProfiles } from "./context/ProfileContext.jsx";
-import { getCategoryMeta, getSmartGroupMeta } from "./lib/categories.js";
+import { getCategoryMeta } from "./lib/categories.js";
 
 const Overview = lazy(() => import("./pages/Overview.jsx"));
 const InboxExplorer = lazy(() => import("./pages/InboxExplorer.jsx"));
 const TelegramControl = lazy(() => import("./pages/TelegramControl.jsx"));
 const CleanupApprovals = lazy(() => import("./pages/CleanupApprovals.jsx"));
-const AuditLog = lazy(() => import("./pages/AuditLog.jsx"));
 const Settings = lazy(() => import("./pages/Settings.jsx"));
 const ChatDrawer = lazy(() =>
   import("./components/chat/ChatDrawer.jsx").then((m) => ({
@@ -44,23 +44,22 @@ function PageFallback() {
   );
 }
 
-function usePageTitle(activePlatform) {
+function usePageTitle() {
   const location = useLocation();
   const params = new URLSearchParams(location.search);
   const category = params.get("category");
-  const group = params.get("group");
+  const type = params.get("type");
 
   if (location.pathname === "/inbox") {
-    return category ? getCategoryMeta(category).label : "All Mail";
+    return category ? getCategoryMeta(category).label : "All mail";
   }
   if (location.pathname === "/telegram") {
-    return group ? getSmartGroupMeta(group).label : "Control Center";
+    return type ? `${type}s` : "Chats";
   }
-  if (location.pathname === "/cleanup") {
-    return activePlatform === "gmail" ? "90-Day Cleanup" : "Approval Queue";
+  if (location.pathname === "/cleanup") return "Cleanup";
+  if (location.pathname === "/settings") {
+    return params.get("tab") === "audit" ? "Settings · Audit Log" : "Settings";
   }
-  if (location.pathname === "/audit") return "Audit Log";
-  if (location.pathname === "/settings") return "Settings";
   return "Overview";
 }
 
@@ -73,7 +72,7 @@ function ShellLayout() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
 
-  const pageTitle = usePageTitle(activePlatform);
+  const pageTitle = usePageTitle();
   const activeProfileLabel =
     activePlatform === "gmail"
       ? activeGmail?.account_key || "No Gmail"
@@ -136,9 +135,10 @@ function ShellLayout() {
               {pageTitle}
             </h1>
 
-            <span
-              className="luna-badge luna-badge-muted hidden max-w-[180px] items-center gap-1.5 sm:inline-flex"
-              title={activeProfileLabel}
+            <Link
+              to="/settings"
+              className="luna-focus luna-badge luna-badge-muted hidden max-w-[200px] items-center gap-1.5 sm:inline-flex"
+              title={`${activeProfileLabel} — manage accounts in Settings`}
             >
               <span
                 className={`luna-pulse-dot shrink-0 ${
@@ -146,7 +146,7 @@ function ShellLayout() {
                 }`}
               />
               <span className="truncate">{activeProfileLabel}</span>
-            </span>
+            </Link>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -173,7 +173,16 @@ function ShellLayout() {
             <Suspense fallback={<PageFallback />}>
               <Routes location={location}>
                 <Route path="/" element={<Overview />} />
-                <Route path="/inbox" element={<InboxExplorer />} />
+                <Route
+                  path="/inbox"
+                  element={
+                    activePlatform === "telegram" ? (
+                      <Navigate to="/telegram" replace />
+                    ) : (
+                      <InboxExplorer />
+                    )
+                  }
+                />
                 <Route
                   path="/telegram"
                   element={
@@ -185,7 +194,10 @@ function ShellLayout() {
                   }
                 />
                 <Route path="/cleanup" element={<CleanupApprovals />} />
-                <Route path="/audit" element={<AuditLog />} />
+                <Route
+                  path="/audit"
+                  element={<Navigate to="/settings?tab=audit" replace />}
+                />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>

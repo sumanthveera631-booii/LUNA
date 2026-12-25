@@ -15,7 +15,7 @@ import { useNavigate } from "react-router-dom";
 import { useLunaData } from "../context/LunaDataContext.jsx";
 import { useProfiles } from "../context/ProfileContext.jsx";
 import { useTheme } from "../context/ThemeContext.jsx";
-import { CATEGORIES, SMART_GROUPS } from "../lib/categories.js";
+import { CATEGORIES, TELEGRAM_TYPES } from "../lib/categories.js";
 import { useOverlayEffects } from "./ui/OverlayModal.jsx";
 
 function fuzzyMatchScore(haystack, needle) {
@@ -41,12 +41,7 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
   const {
     activePlatform,
     setActivePlatform,
-    gmailProfiles,
-    telegramProfiles,
-    activeGmail,
-    activeTelegram,
     activeAccountKey,
-    switchProfile,
   } = useProfiles();
   const { refreshStats, loadTelegramEntities } = useLunaData();
   const { toggleTheme, theme } = useTheme();
@@ -98,41 +93,6 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
       },
     ];
 
-    for (const p of gmailProfiles) {
-      list.push({
-        id: `prof-gmail-${p.account_key}`,
-        group: "Gmail Profiles",
-        label: `Gmail: ${p.account_key}`,
-        keywords: `gmail profile account ${p.account_key}`,
-        icon: Mail,
-        active:
-          activePlatform === "gmail" &&
-          activeGmail?.account_key === p.account_key,
-        run: async () => {
-          setActivePlatform("gmail");
-          await switchProfile("gmail", p.account_key);
-        },
-      });
-    }
-
-    for (const p of telegramProfiles) {
-      const label = p.display_name || p.account_key;
-      list.push({
-        id: `prof-tg-${p.account_key}`,
-        group: "Telegram Profiles",
-        label: `Telegram: ${label}`,
-        keywords: `telegram profile account ${label} ${p.account_key}`,
-        icon: Send,
-        active:
-          activePlatform === "telegram" &&
-          activeTelegram?.account_key === p.account_key,
-        run: async () => {
-          setActivePlatform("telegram");
-          await switchProfile("telegram", p.account_key);
-        },
-      });
-    }
-
     list.push(
       {
         id: "nav-overview",
@@ -144,9 +104,9 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
       },
       {
         id: "nav-all-mail",
-        group: "Gmail Categories",
-        label: "All Mail",
-        keywords: "gmail inbox all mail",
+        group: "Gmail",
+        label: "All mail",
+        keywords: "gmail inbox sent spam trash all mail",
         icon: Mail,
         run: () => {
           setActivePlatform("gmail");
@@ -158,7 +118,7 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
     for (const cat of CATEGORIES) {
       list.push({
         id: `cat-${cat.key}`,
-        group: "Gmail Categories",
+        group: "Gmail",
         label: `Gmail: ${cat.label}`,
         keywords: `gmail category ${cat.label} ${cat.key}`,
         icon: Mail,
@@ -170,10 +130,10 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
     }
 
     list.push({
-      id: "nav-tg-control",
-      group: "Telegram Groups",
-      label: "Telegram Control Center",
-      keywords: "telegram groups bots channels entities",
+      id: "nav-tg-chats",
+      group: "Telegram",
+      label: "Chats",
+      keywords: "telegram chats groups channels bots people",
       icon: Send,
       run: () => {
         setActivePlatform("telegram");
@@ -181,16 +141,16 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
       },
     });
 
-    for (const grp of SMART_GROUPS) {
+    for (const dtype of TELEGRAM_TYPES) {
       list.push({
-        id: `grp-${grp.key}`,
-        group: "Telegram Groups",
-        label: `Telegram: ${grp.label}`,
-        keywords: `telegram smart group ${grp.label} ${grp.key}`,
+        id: `type-${dtype}`,
+        group: "Telegram",
+        label: `Telegram: ${dtype}`,
+        keywords: `telegram type ${dtype}`,
         icon: Send,
         run: () => {
           setActivePlatform("telegram");
-          navigate(`/telegram?group=${grp.key}`);
+          navigate(`/telegram?type=${dtype}`);
         },
       });
     }
@@ -199,26 +159,26 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
       {
         id: "nav-cleanup",
         group: "Navigate",
-        label: activePlatform === "gmail" ? "90-Day Cleanup" : "Approval Queue",
+        label: "Cleanup",
         keywords: "cleanup trash approvals queue",
         icon: ArrowRight,
         run: () => navigate("/cleanup"),
       },
       {
+        id: "nav-settings",
+        group: "Navigate",
+        label: "Settings & Accounts",
+        keywords: "settings accounts cleanup policy scheduler audit",
+        icon: ArrowRight,
+        run: () => navigate("/settings"),
+      },
+      {
         id: "nav-audit",
         group: "Navigate",
         label: "Audit Log",
-        keywords: "audit logs history realtime",
+        keywords: "audit logs history realtime settings",
         icon: ArrowRight,
-        run: () => navigate("/audit"),
-      },
-      {
-        id: "nav-settings",
-        group: "Navigate",
-        label: "Settings",
-        keywords: "settings cleanup policy scheduler",
-        icon: ArrowRight,
-        run: () => navigate("/settings"),
+        run: () => navigate("/settings?tab=audit"),
       },
       {
         id: "act-chat",
@@ -261,17 +221,12 @@ export function CommandPalette({ open, onClose, onOpenChat }) {
     return list;
   }, [
     activeAccountKey,
-    activeGmail,
     activePlatform,
-    activeTelegram,
-    gmailProfiles,
     loadTelegramEntities,
     navigate,
     onOpenChat,
     refreshStats,
     setActivePlatform,
-    switchProfile,
-    telegramProfiles,
     theme,
     toggleTheme,
   ]);

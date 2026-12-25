@@ -9,7 +9,7 @@ import { supabase } from "../lib/supabase.js";
 
 const PAGE_SIZE = 50;
 
-export default function AuditLog() {
+export function AuditLogPanel({ embedded = false }) {
   const { activePlatform, activeAccountKey } = useProfiles();
   const { enqueueTelegramCall } = useLunaData();
 
@@ -126,36 +126,77 @@ export default function AuditLog() {
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="Audit Log"
-        lastRefreshedAt={lastRefreshedAt}
-        secondaryAction={{
-          label: "Reload",
-          onClick: fetchLogs,
-          disabled: loading || !activeAccountKey,
-          spinning: loading,
-        }}
-        primaryAction={{
-          label: scanning
-            ? "Scanning..."
-            : activePlatform === "gmail"
-              ? "Scan Inbox"
-              : "Triage Telegram",
-          icon: <Play className="h-3.5 w-3.5" />,
-          onClick: handleRunScan,
-          disabled: scanning || !activeAccountKey,
-        }}
-      />
+      {!embedded ? (
+        <PageHeader
+          title="Audit Log"
+          lastRefreshedAt={lastRefreshedAt}
+          secondaryAction={{
+            label: "Reload",
+            onClick: fetchLogs,
+            disabled: loading || !activeAccountKey,
+            spinning: loading,
+          }}
+          primaryAction={{
+            label: scanning
+              ? "Scanning..."
+              : activePlatform === "gmail"
+                ? "Scan Inbox"
+                : "Triage Telegram",
+            icon: <Play className="h-3.5 w-3.5" />,
+            onClick: handleRunScan,
+            disabled: scanning || !activeAccountKey,
+          }}
+        />
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="luna-badge luna-badge-primary">
+              <Radio className="h-3 w-3" />
+              <span>{realtimeActive ? "LIVE REALTIME" : "SYNCED"}</span>
+            </span>
+            <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
+              {totalCount} events
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={fetchLogs}
+              disabled={loading || !activeAccountKey}
+              className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-surface disabled:opacity-50"
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              onClick={handleRunScan}
+              disabled={scanning || !activeAccountKey}
+              className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>
+                {scanning
+                  ? "Scanning..."
+                  : activePlatform === "gmail"
+                    ? "Triage Gmail"
+                    : "Triage Telegram"}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
-      <div className="flex items-center justify-between gap-2">
-        <span className="luna-badge luna-badge-primary">
-          <Radio className="h-3 w-3" />
-          <span>{realtimeActive ? "LIVE REALTIME" : "SYNCED"}</span>
-        </span>
-        <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
-          {totalCount} events
-        </span>
-      </div>
+      {!embedded && (
+        <div className="flex items-center justify-between gap-2">
+          <span className="luna-badge luna-badge-primary">
+            <Radio className="h-3 w-3" />
+            <span>{realtimeActive ? "LIVE REALTIME" : "SYNCED"}</span>
+          </span>
+          <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
+            {totalCount} events
+          </span>
+        </div>
+      )}
 
       {error && (
         <div
@@ -268,5 +309,9 @@ export default function AuditLog() {
       )}
     </div>
   );
+}
+
+export default function AuditLog() {
+  return <AuditLogPanel />;
 }
 

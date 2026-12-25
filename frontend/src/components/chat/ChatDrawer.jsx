@@ -351,14 +351,10 @@ export function ChatDrawer({ externalOpen = false, onExternalOpenChange }) {
                                           <span>
                                             {formatShortDate(src.received_at)}
                                           </span>
-                                          {src.platform === "gmail" && (
+                                          {srcUrl && (
                                             <ExternalLink
                                               className="h-3 w-3"
-                                              style={{
-                                                color: srcUrl
-                                                  ? "var(--accent)"
-                                                  : "var(--text-muted)",
-                                              }}
+                                              style={{ color: "var(--accent)" }}
                                             />
                                           )}
                                         </span>
@@ -390,7 +386,7 @@ export function ChatDrawer({ externalOpen = false, onExternalOpenChange }) {
                                       type="button"
                                       onClick={() =>
                                         setGmailNotice(
-                                          "Select a Gmail profile in the Profile Switcher first."
+                                          "Connect or select a Gmail account in Settings first."
                                         )
                                       }
                                       className="luna-focus luna-row block w-full rounded-xl p-2.5 text-left text-[11px]"

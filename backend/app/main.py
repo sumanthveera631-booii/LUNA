@@ -12,6 +12,7 @@ from app.agent.chat_assistant import answer_user_question
 from app.config import CORS_ORIGINS, LUNA_API_SECRET
 from app.connectors.gmail_client import (
     add_or_reconnect_gmail_profile,
+    classify_pending_gmail,
     get_latest_scan_status,
     get_system_stats,
     handle_cleanup_decision,
@@ -30,7 +31,17 @@ from app.connectors.telegram_client import (
     bulk_leave_telegram_dialogs,
     execute_approval_decision,
     list_telegram_entities,
+    sync_telegram_dialogs,
     triage_telegram_dialogs,
+    update_telegram_dialog_suggestion,
+)
+from app.db.schema_guard import (
+    MIGRATION_FILE,
+    SchemaIncompleteError,
+    get_schema_state,
+    is_missing_schema_exception,
+    require_schema,
+    verify_database_schema,
 )
 from app.db.supabase_client import check_db_connection, supabase
 from app.scheduler import (
@@ -38,13 +49,15 @@ from app.scheduler import (
     run_commercial_cleanup_cycle,
     start_scheduler,
     stop_scheduler,
+    sync_scheduler_schema_pause,
 )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage APScheduler startup and shutdown across FastAPI lifespan."""
-    start_scheduler()
+    """Verify database schema, pause blocked jobs, and manage APScheduler lifespan."""
+    schema_state = verify_database_schema()
+    start_scheduler(paused_jobs=schema_state.get("affected_jobs", []))
     try:
         yield
     finally:
@@ -52,6 +65,32 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="LUNA API", version="0.6.0", lifespan=lifespan)
+
+
+@app.exception_handler(SchemaIncompleteError)
+async def schema_incomplete_handler(request: Request, exc: SchemaIncompleteError):
+    """Return a readable 503 whenever required tables or columns are missing."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": str(exc),
+            "error": "schema_incomplete",
+            "missing": exc.missing,
+            "migration_file": MIGRATION_FILE,
+        },
+    )
+
+
+def _raise_endpoint_error(exc: Exception) -> None:
+    if isinstance(exc, SchemaIncompleteError):
+        raise exc
+    if is_missing_schema_exception(exc):
+        raise SchemaIncompleteError([], str(exc)) from exc
+    if isinstance(exc, LookupError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 app.add_middleware(
     CORSMiddleware,
@@ -116,44 +155,67 @@ class BulkLeaveRequest(BaseModel):
     account_key: str | None = None
 
 
+class TelegramSuggestionRequest(BaseModel):
+    account_key: str | None = None
+    suggestion: Literal["Keep", "Review", "Leave"]
+    reason: str | None = None
+
+
 @app.get("/health")
 def health_check():
-    """Return service health and database connectivity status."""
+    """Return service health, database connectivity, and schema readiness status."""
+    schema_state = get_schema_state()
     return {
         "status": "ok",
         "service": "LUNA",
         "db_connected": check_db_connection(),
+        "schema_ready": schema_state.get("ready", True),
+        "missing_schema": schema_state.get("missing", []),
+    }
+
+
+@app.post("/api/system/schema/recheck")
+def recheck_schema():
+    """Re-verify database schema and update paused scheduler jobs."""
+    schema_state = verify_database_schema(force_log=True)
+    sync_scheduler_schema_pause(schema_state.get("affected_jobs", []))
+    return {
+        "schema_ready": schema_state.get("ready", False),
+        "missing_schema": schema_state.get("missing", []),
+        "paused_jobs": schema_state.get("affected_jobs", []),
+        "checked_at": schema_state.get("checked_at"),
     }
 
 
 @app.get("/api/profiles")
 def profiles_list():
     """List saved Gmail and Telegram profiles and auto-migrate legacy token.json."""
+    require_schema("luna_profiles")
     try:
         migrate_legacy_gmail_token()
         return list_profiles()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/profiles/activate")
 def profiles_activate(payload: ActivateProfileRequest):
     """Switch the active Gmail or Telegram profile."""
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
     try:
         return set_active_profile(payload.platform, payload.account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/profiles/gmail/add")
 async def profiles_gmail_add():
     """Authenticate a new Gmail account via OAuth and activate its profile."""
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
     try:
         return await asyncio.to_thread(add_or_reconnect_gmail_profile)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.delete("/api/profiles/{platform}/{account_key:path}")
@@ -161,74 +223,93 @@ def profiles_delete(
     platform: Literal["gmail", "telegram"], account_key: str
 ):
     """Delete a saved Gmail or Telegram profile and its local credential file."""
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
     try:
         return delete_profile(platform, account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/triage/gmail")
 def trigger_gmail_triage(limit: int = 10, account_key: str | None = None):
     """Classify unread Gmail messages for the requested or active profile."""
+    require_schema("luna_profiles", "messages.classification_status", "audit_logs")
     try:
         return triage_unread_emails(max_results=limit, account_key=account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/scan/gmail/historical")
-def trigger_historical_scan(batch_size: int = 25, account_key: str | None = None):
-    """Run or resume a paginated historical scan over the requested or active Gmail INBOX."""
+def trigger_historical_scan(
+    batch_size: int = 25,
+    account_key: str | None = None,
+    folder: Literal["ALL", "INBOX", "SENT", "SPAM", "TRASH"] = "ALL",
+):
+    """Run or resume a paginated historical metadata sync over Gmail (All, Inbox, Sent, Spam, Trash)."""
+    require_schema(
+        "luna_profiles",
+        "scan_jobs.account_key",
+        "messages.classification_status",
+        "audit_logs",
+    )
     try:
-        return run_historical_scan(batch_size=batch_size, account_key=account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return run_historical_scan(
+            batch_size=batch_size, account_key=account_key, folder=folder
+        )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/classify/gmail")
+def trigger_gmail_classification(
+    batch_size: int = 15, account_key: str | None = None
+):
+    """Classify metadata-synced pending Gmail messages in quota-aware batches."""
+    require_schema("luna_profiles", "messages.classification_status", "audit_logs")
+    try:
+        return classify_pending_gmail(batch_size=batch_size, account_key=account_key)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
 
 
 @app.get("/api/scan/status")
-def scan_status(account_key: str | None = None):
+def scan_status(account_key: str | None = None, folder: str | None = None):
     """Return the latest Gmail scan_jobs progress record for a specific or active profile."""
+    require_schema("luna_profiles", "scan_jobs.account_key")
     try:
         if account_key is not None:
             profile = resolve_profile("gmail", account_key)
-            latest = get_latest_scan_status(account_key=profile["account_key"])
+            latest = get_latest_scan_status(
+                account_key=profile["account_key"], folder=folder
+            )
         else:
-            latest = get_latest_scan_status()
+            latest = get_latest_scan_status(folder=folder)
         if latest is None:
             return {"status": "IDLE", "message": "No scan jobs found."}
         return latest
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/cleanup/decision")
 def cleanup_decision(payload: CleanupDecisionRequest):
     """Approve, reject, or permanently keep a deletion-eligible message."""
+    require_schema("messages.classification_status", "audit_logs")
     try:
         return handle_cleanup_decision(payload.message_id, payload.action)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/cleanup/restore")
 def cleanup_restore(payload: CleanupRestoreRequest):
     """Restore a trashed message from Gmail Trash and mark it kept."""
+    require_schema("messages.classification_status", "audit_logs")
     try:
         return handle_cleanup_restore(payload.message_id)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.get("/api/stats")
@@ -237,21 +318,58 @@ def stats(
     platform: Literal["gmail", "telegram"] | None = Query(default=None),
 ):
     """Return category counts, cleanup metrics, and scan failures scoped to platform & account_key."""
+    if platform == "telegram":
+        require_schema("messages.classification_status")
+    else:
+        require_schema("messages.classification_status", "scan_jobs.account_key")
     try:
         return get_system_stats(account_keys=account_key, platform=platform)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.get("/api/telegram/entities")
-async def telegram_entities(limit: int = 150, account_key: str | None = None):
-    """List Telegram dialogs classified by smart category for the requested or active profile."""
+async def telegram_entities(
+    limit: int | None = None,
+    account_key: str | None = None,
+    refresh: bool = False,
+):
+    """List all Telegram dialogs (uncapped, including archived) for the requested or active profile."""
+    require_schema("luna_profiles", "telegram_dialogs")
     try:
-        return await list_telegram_entities(limit=limit, account_key=account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return await list_telegram_entities(
+            limit=limit, account_key=account_key, refresh=refresh
+        )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/sync")
+async def telegram_sync(account_key: str | None = None):
+    """Sync all Telegram dialogs (including archived) into telegram_dialogs."""
+    require_schema("luna_profiles", "telegram_dialogs")
+    try:
+        return await sync_telegram_dialogs(account_key=account_key)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/dialogs/{dialog_id}/suggestion")
+async def telegram_dialog_suggestion(
+    dialog_id: int, payload: TelegramSuggestionRequest
+):
+    """Persist user suggestion override for a Telegram dialog so resyncs preserve it."""
+    require_schema("luna_profiles", "telegram_dialogs", "audit_logs")
+    try:
+        return await asyncio.to_thread(
+            update_telegram_dialog_suggestion,
+            dialog_id,
+            payload.suggestion,
+            payload.account_key,
+            payload.reason,
+        )
+    except Exception as exc:
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/telegram/bulk-leave")
@@ -259,6 +377,7 @@ async def telegram_bulk_leave(
     payload: BulkLeaveRequest, account_key: str | None = None
 ):
     """Leave/delete multiple Telegram dialogs with rate-limit pacing."""
+    require_schema("luna_profiles", "telegram_dialogs", "audit_logs")
     try:
         target_key = (
             payload.account_key if payload.account_key is not None else account_key
@@ -266,37 +385,40 @@ async def telegram_bulk_leave(
         return await bulk_leave_telegram_dialogs(
             payload.dialog_ids, account_key=target_key
         )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/triage/telegram")
 async def trigger_telegram_triage(limit: int = 15, account_key: str | None = None):
     """Fetch unread Telegram dialogs for the requested or active profile and stage approvals."""
+    require_schema(
+        "luna_profiles",
+        "telegram_dialogs",
+        "messages.classification_status",
+        "approval_queue",
+        "audit_logs",
+    )
     try:
         return await triage_telegram_dialogs(limit=limit, account_key=account_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/approvals/decide")
 async def decide_approval(payload: ApprovalDecisionRequest):
     """Approve or reject a staged item in approval_queue."""
+    require_schema("approval_queue", "audit_logs")
     try:
         return await execute_approval_decision(payload.approval_id, payload.action)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/settings/cleanup")
 def update_cleanup_settings(payload: CleanupSettingsRequest):
     """Update auto-cleanup settings (row id=1) and record audit trail."""
+    require_schema("luna_settings", "audit_logs")
     if supabase is None:
         raise HTTPException(status_code=500, detail="Supabase client is not configured.")
     if payload.commercial_retention_days < 1:
@@ -342,7 +464,7 @@ def update_cleanup_settings(payload: CleanupSettingsRequest):
 
         return updated
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.get("/api/scheduler/status")
@@ -354,15 +476,17 @@ def scheduler_status():
 @app.post("/api/scheduler/run-cleanup-now")
 async def run_cleanup_now():
     """Manually trigger the 30/60/85/90-day commercial cleanup sweep."""
+    require_schema("luna_settings", "messages.classification_status", "audit_logs")
     try:
         return await run_commercial_cleanup_cycle()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)
 
 
 @app.post("/api/chat/ask")
 async def ask_luna_chat(payload: ChatAskRequest):
     """Answer natural-language questions scoped to active Gmail/Telegram accounts."""
+    require_schema("messages.classification_status")
     try:
         preferred = None if payload.provider == "auto" else payload.provider
         return await asyncio.to_thread(
@@ -373,7 +497,5 @@ async def ask_luna_chat(payload: ChatAskRequest):
             payload.account_key,
             payload.account_keys,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _raise_endpoint_error(exc)

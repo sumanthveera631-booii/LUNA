@@ -1,8 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
-import os
-from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -15,11 +13,13 @@ from app.connectors.telegram_client import (
     has_any_telegram_session,
     triage_telegram_dialogs,
 )
+from app.db.schema_guard import get_schema_state
 from app.db.supabase_client import supabase
 
 logger = logging.getLogger(__name__)
 
 scheduler = AsyncIOScheduler()
+_paused_due_to_schema: set[str] = set()
 
 
 def has_telegram_session() -> bool:
@@ -178,9 +178,10 @@ def _run_commercial_cleanup_sync() -> dict:
         supabase.table("messages")
         .select("*")
         .eq("category", "COMMERCIAL")
-        .eq("deletion_eligible", True)
         .eq("keep_permanent", False)
-        .eq("deletion_status", "PENDING_REVIEW")
+        .eq("classification_status", "CLASSIFIED")
+        .not_.eq("folder", "SENT")
+        .in_("deletion_status", ["APPROVED", "PENDING_REVIEW"])
         .execute()
         .data
         or []
@@ -196,6 +197,9 @@ def _run_commercial_cleanup_sync() -> dict:
     }
 
     for msg in candidates:
+        if msg.get("folder") == "SENT" or msg.get("classification_status") != "CLASSIFIED":
+            continue
+
         created_dt = _parse_timestamp(msg.get("created_at")) or _parse_timestamp(
             msg.get("received_at")
         )
@@ -206,9 +210,11 @@ def _run_commercial_cleanup_sync() -> dict:
         stage = int(msg.get("reminder_stage") or 0)
         message_id = msg["id"]
         platform = msg.get("platform", "gmail")
+        status = msg.get("deletion_status", "PENDING_REVIEW")
         title = msg.get("ai_summary") or msg.get("title") or "Commercial item"
 
-        if days_elapsed >= retention_days:
+        # Safety rule: only user-approved commercial mail may ever be trashed.
+        if status == "APPROVED" and days_elapsed >= retention_days:
             if platform == "gmail" and msg.get("external_id"):
                 trash_gmail_message(
                     msg["external_id"], account_key=msg.get("account_key")
@@ -221,14 +227,14 @@ def _run_commercial_cleanup_sync() -> dict:
             _log_scheduler_audit(
                 action_type="AUTO_TRASHED_90D",
                 target_summary=title,
-                reasoning=f"Commercial message reached {days_elapsed} days (>= {retention_days}) without hold; moved to Trash.",
+                reasoning=f"Approved commercial message reached {days_elapsed} days (>= {retention_days}); moved to Trash.",
                 platform=platform,
                 message_id=message_id,
                 details={"days_elapsed": days_elapsed},
             )
             summary["trashed"] += 1
 
-        elif days_elapsed >= 85 and stage < 85:
+        elif status == "PENDING_REVIEW" and days_elapsed >= 85 and stage < 85:
             supabase.table("messages").update({"reminder_stage": 85}).eq(
                 "id", message_id
             ).execute()
@@ -242,7 +248,7 @@ def _run_commercial_cleanup_sync() -> dict:
             )
             summary["warned_85"] += 1
 
-        elif days_elapsed >= 60 and stage < 60:
+        elif status == "PENDING_REVIEW" and days_elapsed >= 60 and stage < 60:
             supabase.table("messages").update({"reminder_stage": 60}).eq(
                 "id", message_id
             ).execute()
@@ -256,7 +262,7 @@ def _run_commercial_cleanup_sync() -> dict:
             )
             summary["reminded_60"] += 1
 
-        elif days_elapsed >= 30 and stage < 30:
+        elif status == "PENDING_REVIEW" and days_elapsed >= 30 and stage < 30:
             supabase.table("messages").update({"reminder_stage": 30}).eq(
                 "id", message_id
             ).execute()
@@ -285,8 +291,22 @@ async def run_commercial_cleanup_cycle() -> dict:
         return {"status": "error", "error": str(exc)}
 
 
-def start_scheduler() -> None:
-    """Register all 4 LUNA background jobs and start the AsyncIOScheduler."""
+def sync_scheduler_schema_pause(paused_jobs: set[str] | list[str] | None = None) -> None:
+    """Pause jobs affected by missing schema and resume recovered jobs."""
+    global _paused_due_to_schema
+    target_paused = set(paused_jobs or [])
+
+    for job in scheduler.get_jobs():
+        if job.id in target_paused:
+            scheduler.pause_job(job.id)
+        elif job.id in _paused_due_to_schema:
+            scheduler.resume_job(job.id)
+
+    _paused_due_to_schema = target_paused
+
+
+def start_scheduler(paused_jobs: set[str] | list[str] | None = None) -> None:
+    """Register all 4 LUNA background jobs, pausing any blocked by missing schema."""
     scheduler.add_job(
         poll_new_emails,
         trigger="interval",
@@ -325,6 +345,8 @@ def start_scheduler() -> None:
         scheduler.start()
         logger.info("LUNA AsyncIOScheduler started with 4 background jobs.")
 
+    sync_scheduler_schema_pause(paused_jobs)
+
 
 def stop_scheduler() -> None:
     """Gracefully shut down the AsyncIOScheduler."""
@@ -334,16 +356,23 @@ def stop_scheduler() -> None:
 
 
 def get_scheduler_status() -> dict:
-    """Return running state, registered jobs, and Telegram polling readiness."""
+    """Return running state, schema readiness, registered jobs, and Telegram readiness."""
+    schema_state = get_schema_state()
     return {
         "running": scheduler.running,
+        "schema_ready": schema_state.get("ready", True),
+        "missing_schema": schema_state.get("missing", []),
+        "paused_jobs": sorted(_paused_due_to_schema),
         "telegram_session_authorized": has_telegram_session(),
         "telegram_polling": (
-            "active" if is_telegram_ready() else "waiting_for_session_auth"
+            "paused_missing_schema"
+            if "poll_telegram_safe" in _paused_due_to_schema
+            else ("active" if is_telegram_ready() else "waiting_for_session_auth")
         ),
         "jobs": [
             {
                 "id": job.id,
+                "paused": job.id in _paused_due_to_schema or job.next_run_time is None,
                 "next_run_time": (
                     job.next_run_time.isoformat()
                     if job.next_run_time

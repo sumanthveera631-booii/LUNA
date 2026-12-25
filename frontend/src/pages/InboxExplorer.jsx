@@ -3,6 +3,8 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   Calendar,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   ExternalLink,
   MoreHorizontal,
@@ -14,10 +16,8 @@ import {
   Square,
   Trash2,
   X,
-  ChevronLeft,
-  ChevronRight,
 } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ActionSheet } from "../components/ui/ActionSheet.jsx";
 import { useOverlayEffects } from "../components/ui/OverlayModal.jsx";
 import { PageHeader } from "../components/ui/PageHeader.jsx";
@@ -26,6 +26,8 @@ import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
 import {
   CATEGORIES,
+  GMAIL_FOLDERS,
+  GMAIL_GROUPS,
   formatShortDate,
   getCategoryMeta,
 } from "../lib/categories.js";
@@ -35,9 +37,20 @@ import { copyToClipboard, useListKeyboard } from "../lib/useListKeyboard.js";
 
 const PAGE_SIZE = 50;
 
+function isCleanupEligible(msg) {
+  return (
+    msg.category === "COMMERCIAL" &&
+    msg.classification_status === "CLASSIFIED" &&
+    msg.folder !== "SENT" &&
+    msg.deletion_status !== "TRASHED"
+  );
+}
+
 export default function InboxExplorer() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const categoryParam = searchParams.get("category") || "ALL";
+  const folderParam = (searchParams.get("folder") || "ALL").toUpperCase();
+  const groupParam = (searchParams.get("group") || "ALL").toUpperCase();
+  const categoryParam = (searchParams.get("category") || "ALL").toUpperCase();
 
   const { activeGmail } = useProfiles();
   const accountKey = activeGmail?.account_key || null;
@@ -54,7 +67,8 @@ export default function InboxExplorer() {
   const [totalCount, setTotalCount] = useState(0);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [scanning, setScanning] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [classifying, setClassifying] = useState(false);
   const [error, setError] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -83,7 +97,7 @@ export default function InboxExplorer() {
   useEffect(() => {
     setPage(0);
     setSelectedIds([]);
-  }, [accountKey, categoryParam, debouncedSearch]);
+  }, [accountKey, folderParam, groupParam, categoryParam, debouncedSearch]);
 
   useEffect(() => {
     setBulkBarVisible(selectMode && selectedIds.length > 0);
@@ -117,8 +131,23 @@ export default function InboxExplorer() {
         .eq("platform", "gmail")
         .eq("account_key", accountKey);
 
-      if (categoryParam && categoryParam !== "ALL") {
-        query = query.eq("category", categoryParam);
+      if (folderParam !== "ALL") {
+        query = query.eq("folder", folderParam);
+      }
+
+      if (categoryParam !== "ALL") {
+        query = query
+          .eq("category", categoryParam)
+          .eq("classification_status", "CLASSIFIED");
+      } else if (groupParam === "PENDING_CLASSIFY") {
+        query = query.eq("classification_status", "PENDING");
+      } else if (groupParam !== "ALL") {
+        const grp = GMAIL_GROUPS.find((g) => g.key === groupParam);
+        if (grp) {
+          query = query
+            .in("category", grp.categories)
+            .eq("classification_status", "CLASSIFIED");
+        }
       }
 
       if (debouncedSearch) {
@@ -145,7 +174,7 @@ export default function InboxExplorer() {
       }
       setLoading(false);
     },
-    [accountKey, categoryParam, debouncedSearch, page]
+    [accountKey, folderParam, groupParam, categoryParam, debouncedSearch, page]
   );
 
   useEffect(() => {
@@ -161,39 +190,73 @@ export default function InboxExplorer() {
     onOpen: (msg) => setSelectedMessage(msg),
   });
 
-  const setCategory = (catKey) => {
+  const updateFilterParams = (patch) => {
     const next = new URLSearchParams(searchParams);
-    if (!catKey || catKey === "ALL") next.delete("category");
-    else next.set("category", catKey);
+    for (const [k, v] of Object.entries(patch)) {
+      if (!v || v === "ALL") next.delete(k);
+      else next.set(k, v);
+    }
     setSearchParams(next);
   };
 
-  const handleScanInbox = async () => {
+  const handleSyncMail = async () => {
     if (!accountKey) return;
-    setScanning(true);
+    setSyncing(true);
     setError("");
     try {
-      await apiRequest(
-        `/api/triage/gmail?limit=10&account_key=${encodeURIComponent(accountKey)}`,
+      const folder = GMAIL_FOLDERS.some((f) => f.key === folderParam)
+        ? folderParam
+        : "ALL";
+      const res = await apiRequest(
+        `/api/scan/gmail/historical?batch_size=25&folder=${folder}&account_key=${encodeURIComponent(
+          accountKey
+        )}`,
         { method: "POST" }
       );
       await Promise.all([
         fetchMessages({ silent: true }),
         refreshStats({ platform: "gmail", accountKey, silent: true }),
       ]);
-      pushNotice("Gmail inbox triage finished.", "info");
+      pushNotice(
+        `Synced +${res?.batch?.saved_metadata ?? 0} mail item(s).`,
+        "info"
+      );
     } catch (err) {
-      setError(err.message || "Scan failed.");
+      setError(err.message || "Sync failed.");
     } finally {
-      setScanning(false);
+      setSyncing(false);
+    }
+  };
+
+  const handleClassifyBatch = async () => {
+    if (!accountKey) return;
+    setClassifying(true);
+    setError("");
+    try {
+      const res = await apiRequest(
+        `/api/classify/gmail?batch_size=15&account_key=${encodeURIComponent(
+          accountKey
+        )}`,
+        { method: "POST" }
+      );
+      await Promise.all([
+        fetchMessages({ silent: true }),
+        refreshStats({ platform: "gmail", accountKey, silent: true }),
+      ]);
+      pushNotice(`Classified ${res?.classified ?? 0} email(s).`, "info");
+    } catch (err) {
+      setError(err.message || "Classification failed.");
+    } finally {
+      setClassifying(false);
     }
   };
 
   const scheduleDecision = (rows, action) => {
-    if (!rows.length || !accountKey) return;
-    const ids = rows.map((r) => r.id);
-    const prevSnapshot = new Map(rows.map((r) => [r.id, { ...r }]));
-    const targetStatus = action === "APPROVE" ? "TRASHED" : "KEPT";
+    const eligibleRows = rows.filter(isCleanupEligible);
+    if (!eligibleRows.length || !accountKey) return;
+    const ids = eligibleRows.map((r) => r.id);
+    const prevSnapshot = new Map(eligibleRows.map((r) => [r.id, { ...r }]));
+    const targetStatus = action === "APPROVE" ? "TRASHED" : "REJECTED";
 
     const applyLocalUpdate = (updatesMap) => {
       setMessages((prev) =>
@@ -204,13 +267,14 @@ export default function InboxExplorer() {
       );
     };
 
-    const labelVerb = action === "APPROVE" ? "Move to Gmail Trash" : "Mark Keep Permanently";
+    const labelVerb =
+      action === "APPROVE" ? "Move to Gmail Trash" : "Mark Keep Permanently";
     scheduleUndoAction({
       label: `${labelVerb} (${ids.length} email${ids.length > 1 ? "s" : ""})`,
       scopeKey: `gmail:${accountKey}`,
       onOptimistic: () => {
         const nextMap = new Map();
-        for (const r of rows) {
+        for (const r of eligibleRows) {
           nextMap.set(r.id, {
             ...r,
             deletion_status: targetStatus,
@@ -282,13 +346,8 @@ export default function InboxExplorer() {
 
   const buildRowActions = (msg) => {
     const gmailUrl = getGmailMessageUrl(msg.external_id, accountKey);
-    const canTrash =
-      msg.category === "COMMERCIAL" && msg.deletion_status !== "TRASHED";
+    const eligible = isCleanupEligible(msg);
     const isTrashed = msg.deletion_status === "TRASHED";
-    const canKeep =
-      msg.category === "COMMERCIAL" &&
-      msg.deletion_status !== "KEPT" &&
-      !isTrashed;
 
     const actions = [];
     if (gmailUrl) {
@@ -300,20 +359,20 @@ export default function InboxExplorer() {
         accent: true,
       });
     }
-    if (canKeep) {
-      actions.push({
-        key: "keep",
-        label: "Keep permanently",
-        icon: ShieldCheck,
-        onClick: () => scheduleDecision([msg], "KEEP"),
-      });
-    }
-    if (canTrash) {
+    if (eligible) {
       actions.push({
         key: "trash",
         label: "Move to Trash",
         icon: Trash2,
         onClick: () => scheduleDecision([msg], "APPROVE"),
+      });
+    }
+    if (eligible && !msg.keep_permanent) {
+      actions.push({
+        key: "keep",
+        label: "Keep permanently",
+        icon: ShieldCheck,
+        onClick: () => scheduleDecision([msg], "KEEP"),
       });
     }
     if (isTrashed) {
@@ -335,6 +394,7 @@ export default function InboxExplorer() {
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
   const stats = currentScope.stats;
+  const unclassifiedCount = stats?.unclassified_count ?? 0;
 
   const selectedRows = useMemo(
     () => messages.filter((m) => selectedIds.includes(m.id)),
@@ -345,26 +405,41 @@ export default function InboxExplorer() {
     <div className="space-y-4 pb-20">
       <PageHeader
         title={
-          categoryParam === "ALL"
-            ? "All Mail"
-            : getCategoryMeta(categoryParam).label
+          categoryParam !== "ALL"
+            ? getCategoryMeta(categoryParam).label
+            : groupParam === "PENDING_CLASSIFY"
+              ? "Unclassified"
+              : groupParam !== "ALL"
+                ? GMAIL_GROUPS.find((g) => g.key === groupParam)?.label || "All mail"
+                : "All mail"
         }
         lastRefreshedAt={lastRefreshedAt}
-        secondaryAction={{
-          label: "Sync",
-          onClick: () => fetchMessages(),
-          disabled: loading || !accountKey,
-          spinning: loading,
-        }}
+        secondaryAction={
+          unclassifiedCount > 0
+            ? {
+                label: classifying
+                  ? "Classifying..."
+                  : `Classify (${unclassifiedCount})`,
+                onClick: handleClassifyBatch,
+                disabled: classifying || !accountKey,
+                spinning: classifying,
+              }
+            : {
+                label: "Reload",
+                onClick: () => fetchMessages(),
+                disabled: loading || !accountKey,
+                spinning: loading,
+              }
+        }
         primaryAction={{
-          label: scanning ? "Scanning..." : "Scan Inbox",
+          label: syncing ? "Syncing..." : "Sync Mail",
           icon: <Play className="h-3.5 w-3.5" />,
-          onClick: handleScanInbox,
-          disabled: scanning || !accountKey,
+          onClick: handleSyncMail,
+          disabled: syncing || !accountKey,
         }}
       />
 
-      {/* Search, Select toggle & Horizontal Scrollable Category Chips */}
+      {/* Search, Folder Chips, Group Chips & Category Chips */}
       <div className="luna-card neu-card space-y-3 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-0 flex-1">
@@ -405,23 +480,109 @@ export default function InboxExplorer() {
           </button>
         </div>
 
+        {/* Folder Filter Chips */}
+        <div className="chip-scroll" role="tablist" aria-label="Folder filter">
+          {GMAIL_FOLDERS.map((folder) => {
+            const active = folderParam === folder.key;
+            const folderCount =
+              folder.key === "ALL"
+                ? stats?.total_messages
+                : stats?.folder_counts?.[folder.key];
+            return (
+              <button
+                key={folder.key}
+                type="button"
+                onClick={() => updateFilterParams({ folder: folder.key })}
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                style={{
+                  backgroundColor: active
+                    ? "var(--primary)"
+                    : "var(--surface-secondary)",
+                  color: active ? "#FFFFFF" : "var(--text-secondary)",
+                }}
+              >
+                {folder.label}{" "}
+                <span className="luna-count ml-1 opacity-80">
+                  {folderCount ?? "—"}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Grouped & Category Filter Chips */}
         <div className="chip-scroll" role="tablist" aria-label="Category filter">
           <button
             type="button"
-            onClick={() => setCategory("ALL")}
+            onClick={() =>
+              updateFilterParams({ group: "ALL", category: "ALL" })
+            }
             className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
             style={{
               backgroundColor:
-                categoryParam === "ALL"
+                groupParam === "ALL" && categoryParam === "ALL"
                   ? "var(--primary)"
                   : "var(--surface-secondary)",
               color:
-                categoryParam === "ALL" ? "#FFFFFF" : "var(--text-secondary)",
+                groupParam === "ALL" && categoryParam === "ALL"
+                  ? "#FFFFFF"
+                  : "var(--text-secondary)",
             }}
           >
-            All{" "}
+            All categories{" "}
             <span className="luna-count ml-1 opacity-80">
-              {stats?.total_messages ?? "—"}
+              {stats?.classified_count ?? "—"}
+            </span>
+          </button>
+
+          {GMAIL_GROUPS.map((grp) => {
+            const active = groupParam === grp.key && categoryParam === "ALL";
+            return (
+              <button
+                key={grp.key}
+                type="button"
+                onClick={() =>
+                  updateFilterParams({ group: grp.key, category: "ALL" })
+                }
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                style={{
+                  backgroundColor: active
+                    ? "var(--primary)"
+                    : "var(--surface-secondary)",
+                  color: active ? "#FFFFFF" : "var(--text-secondary)",
+                }}
+              >
+                {grp.label}{" "}
+                <span className="luna-count ml-1 opacity-80">
+                  {stats?.group_counts?.[grp.key] ?? "—"}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() =>
+              updateFilterParams({
+                group: "PENDING_CLASSIFY",
+                category: "ALL",
+              })
+            }
+            className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+            style={{
+              backgroundColor:
+                groupParam === "PENDING_CLASSIFY"
+                  ? "var(--primary)"
+                  : "var(--surface-secondary)",
+              color:
+                groupParam === "PENDING_CLASSIFY"
+                  ? "#FFFFFF"
+                  : "var(--text-secondary)",
+            }}
+          >
+            Unclassified{" "}
+            <span className="luna-count ml-1 opacity-80">
+              {stats?.unclassified_count ?? "—"}
             </span>
           </button>
 
@@ -431,7 +592,9 @@ export default function InboxExplorer() {
               <button
                 key={cat.key}
                 type="button"
-                onClick={() => setCategory(cat.key)}
+                onClick={() =>
+                  updateFilterParams({ category: cat.key, group: "ALL" })
+                }
                 className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
                 style={{
                   backgroundColor: active
@@ -496,8 +659,17 @@ export default function InboxExplorer() {
       {/* Message List */}
       <div className="luna-card neu-card p-2 sm:p-3">
         {!accountKey ? (
-          <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            Connect or select a Gmail profile from the navigation drawer.
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 p-6 text-sm"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <span>No Gmail account connected.</span>
+            <Link
+              to="/settings"
+              className="luna-focus neu-button tap-target luna-btn luna-btn-primary"
+            >
+              Connect in Settings
+            </Link>
           </div>
         ) : loading && messages.length === 0 ? (
           <div className="space-y-2 p-1">
@@ -513,17 +685,18 @@ export default function InboxExplorer() {
             </span>
             <button
               type="button"
-              onClick={handleScanInbox}
-              disabled={scanning}
+              onClick={handleSyncMail}
+              disabled={syncing}
               className="luna-focus neu-button tap-target luna-btn luna-btn-primary disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>{scanning ? "Scanning..." : "Scan Inbox"}</span>
+              <span>{syncing ? "Syncing..." : "Sync Mail"}</span>
             </button>
           </div>
         ) : (
           <div className="space-y-1">
             {messages.map((msg, idx) => {
+              const isPendingClassify = msg.classification_status === "PENDING";
               const meta = getCategoryMeta(msg.category);
               const isSelected = selectedIds.includes(msg.id);
               const isRowFocused =
@@ -568,20 +741,32 @@ export default function InboxExplorer() {
                       className="luna-focus min-w-0 flex-1 text-left"
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className={`luna-badge ${meta.badgeClass}`}>
-                          {meta.label}
-                        </span>
-                        {msg.subcategory && (
+                        {isPendingClassify ? (
+                          <span className="luna-badge luna-badge-muted">
+                            Unclassified
+                          </span>
+                        ) : (
+                          <span className={`luna-badge ${meta.badgeClass}`}>
+                            {meta.label}
+                          </span>
+                        )}
+                        {msg.folder && msg.folder !== "INBOX" && (
+                          <span className="luna-badge luna-badge-secondary">
+                            {msg.folder}
+                          </span>
+                        )}
+                        {!isPendingClassify && msg.subcategory && (
                           <span className="luna-badge luna-badge-muted">
                             {msg.subcategory}
                           </span>
                         )}
-                        {msg.deletion_status &&
-                          msg.deletion_status !== "NONE" && (
-                            <span className="luna-badge luna-badge-muted">
-                              {msg.deletion_status}
-                            </span>
-                          )}
+                        {(msg.keep_permanent ||
+                          (msg.deletion_status &&
+                            msg.deletion_status !== "NONE")) && (
+                          <span className="luna-badge luna-badge-muted">
+                            {msg.keep_permanent ? "KEPT" : msg.deletion_status}
+                          </span>
+                        )}
                         <span
                           className="font-mono-code ml-auto text-[11px]"
                           style={{ color: "var(--text-muted)" }}
@@ -602,13 +787,22 @@ export default function InboxExplorer() {
                         </span>
                       </div>
 
-                      {msg.ai_summary && (
+                      {msg.ai_summary ? (
                         <p
                           className="mt-1 line-clamp-1 text-xs"
                           style={{ color: "var(--text-muted)" }}
                         >
                           {msg.ai_summary}
                         </p>
+                      ) : (
+                        msg.snippet && (
+                          <p
+                            className="mt-1 line-clamp-1 text-xs"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {msg.snippet}
+                          </p>
+                        )
                       )}
                     </button>
                   </div>
@@ -723,17 +917,13 @@ export default function InboxExplorer() {
               >
                 Clear
               </button>
-              {selectedRows.some((r) => r.category === "COMMERCIAL") && (
+              {selectedRows.some(isCleanupEligible) && (
                 <>
                   <button
                     type="button"
                     onClick={() =>
                       scheduleDecision(
-                        selectedRows.filter(
-                          (r) =>
-                            r.category === "COMMERCIAL" &&
-                            r.deletion_status !== "KEPT"
-                        ),
+                        selectedRows.filter((r) => isCleanupEligible(r) && !r.keep_permanent),
                         "KEEP"
                       )
                     }
@@ -745,11 +935,7 @@ export default function InboxExplorer() {
                     type="button"
                     onClick={() =>
                       scheduleDecision(
-                        selectedRows.filter(
-                          (r) =>
-                            r.category === "COMMERCIAL" &&
-                            r.deletion_status !== "TRASHED"
-                        ),
+                        selectedRows.filter(isCleanupEligible),
                         "APPROVE"
                       )
                     }
@@ -773,7 +959,7 @@ export default function InboxExplorer() {
         onClose={() => setActionSheetRow(null)}
       />
 
-      {/* Full-Screen (mobile) / Slide-Over (desktop) Detail Sheet */}
+      {/* Detail Sheet */}
       <AnimatePresence>
         {selectedMessage && (
           <div className="fixed inset-0 z-[60] flex justify-end">
@@ -807,8 +993,15 @@ export default function InboxExplorer() {
                         getCategoryMeta(selectedMessage.category).badgeClass
                       }`}
                     >
-                      {selectedMessage.category}
+                      {selectedMessage.classification_status === "PENDING"
+                        ? "UNCLASSIFIED"
+                        : selectedMessage.category}
                     </span>
+                    {selectedMessage.folder && (
+                      <span className="luna-badge luna-badge-secondary">
+                        {selectedMessage.folder}
+                      </span>
+                    )}
                     {selectedMessage.subcategory && (
                       <span className="luna-badge luna-badge-muted">
                         {selectedMessage.subcategory}
@@ -858,31 +1051,28 @@ export default function InboxExplorer() {
                     <span>Open in Gmail</span>
                   </a>
                 )}
-                {selectedMessage.category === "COMMERCIAL" &&
-                  selectedMessage.deletion_status !== "TRASHED" && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          scheduleDecision([selectedMessage], "KEEP")
-                        }
-                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
-                      >
-                        <ShieldCheck className="h-3.5 w-3.5" />
-                        <span>Keep</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          scheduleDecision([selectedMessage], "APPROVE")
-                        }
-                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Move to Trash</span>
-                      </button>
-                    </>
-                  )}
+                {isCleanupEligible(selectedMessage) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => scheduleDecision([selectedMessage], "KEEP")}
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>Keep</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        scheduleDecision([selectedMessage], "APPROVE")
+                      }
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Move to Trash</span>
+                    </button>
+                  </>
+                )}
                 {selectedMessage.deletion_status === "TRASHED" && (
                   <button
                     type="button"
@@ -921,7 +1111,10 @@ export default function InboxExplorer() {
                     <span>Summary</span>
                   </div>
                   <p className="mt-1.5 leading-relaxed">
-                    {selectedMessage.ai_summary || "No summary."}
+                    {selectedMessage.ai_summary ||
+                      (selectedMessage.classification_status === "PENDING"
+                        ? "Synced metadata only — awaiting classification."
+                        : "No summary.")}
                   </p>
                 </div>
 

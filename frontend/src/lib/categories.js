@@ -46,6 +46,47 @@ export const SMART_GROUPS = [
   { key: "PERSONAL_OTHER", label: "Contacts / Other" },
 ];
 
+export const GMAIL_GROUPS = [
+  {
+    key: "NEEDS_ATTENTION",
+    label: "Needs attention",
+    categories: ["IMPORTANT", "PERSONAL"],
+  },
+  {
+    key: "RECORDS",
+    label: "Records",
+    categories: ["TRANSACTIONS"],
+  },
+  {
+    key: "CAN_CLEAN_UP",
+    label: "Can clean up",
+    categories: ["NEWSLETTERS", "COMMERCIAL", "LOW_PRIORITY", "SPAM_SUSPICIOUS"],
+  },
+];
+
+export const GMAIL_FOLDERS = [
+  { key: "ALL", label: "All mail" },
+  { key: "INBOX", label: "Inbox" },
+  { key: "SENT", label: "Sent" },
+  { key: "SPAM", label: "Spam" },
+  { key: "TRASH", label: "Trash" },
+];
+
+export const TELEGRAM_TYPES = ["Group", "Channel", "Bot", "Person"];
+export const TELEGRAM_SUGGESTIONS = ["Keep", "Review", "Leave"];
+
+export function getGmailGroupForCategory(categoryKey) {
+  return (
+    GMAIL_GROUPS.find((grp) => grp.categories.includes(categoryKey)) || null
+  );
+}
+
+export function getSuggestionBadgeClass(suggestion) {
+  if (suggestion === "Keep") return "luna-badge-primary";
+  if (suggestion === "Leave") return "luna-badge-secondary";
+  return "luna-badge-muted";
+}
+
 export function getCategoryMeta(categoryKey) {
   return (
     CATEGORIES.find((item) => item.key === categoryKey) || {

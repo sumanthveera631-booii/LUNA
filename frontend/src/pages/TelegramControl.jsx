@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  Archive,
   Bot,
   CheckSquare,
   ChevronLeft,
@@ -15,6 +16,7 @@ import {
   Search,
   Square,
   Terminal,
+  User,
   Users,
   X,
 } from "lucide-react";
@@ -27,10 +29,11 @@ import { useLunaData } from "../context/LunaDataContext.jsx";
 import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
 import {
-  SMART_GROUPS,
+  TELEGRAM_SUGGESTIONS,
+  TELEGRAM_TYPES,
   formatShortDate,
   getCategoryMeta,
-  getSmartGroupMeta,
+  getSuggestionBadgeClass,
   getTelegramEntityUrl,
 } from "../lib/categories.js";
 import { supabase } from "../lib/supabase.js";
@@ -40,6 +43,8 @@ const PAGE_SIZE = 50;
 
 export default function TelegramControl() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const typeParam = searchParams.get("type") || "ALL";
+  const suggestionParam = searchParams.get("suggestion") || "ALL";
   const groupParam = searchParams.get("group") || "ALL";
   const tabParam = searchParams.get("tab") === "messages" ? "messages" : "entities";
 
@@ -51,6 +56,7 @@ export default function TelegramControl() {
     enqueueTelegramCall,
     scheduleUndoAction,
     updateTelegramEntitiesLocal,
+    updateTelegramSuggestion,
     refreshStats,
     setBulkBarVisible,
     pushNotice,
@@ -63,8 +69,9 @@ export default function TelegramControl() {
   const [confirmLeaveTarget, setConfirmLeaveTarget] = useState(null);
   const [detailItem, setDetailItem] = useState(null);
   const [actionSheetItem, setActionSheetItem] = useState(null);
+  const [overrideBusy, setOverrideBusy] = useState(false);
 
-  // Triaged Telegram messages tab state (from Supabase messages)
+  // Triaged Telegram messages tab state
   const [tgMessages, setTgMessages] = useState([]);
   const [tgMsgTotal, setTgMsgTotal] = useState(0);
   const [tgMsgPage, setTgMsgPage] = useState(0);
@@ -81,14 +88,16 @@ export default function TelegramControl() {
 
   const tgEntitiesData = currentScope.telegramEntities;
   const entities = tgEntitiesData?.entities || [];
-  const smartCounts = tgEntitiesData?.smart_counts || {};
+  const typeCounts = tgEntitiesData?.type_counts || {};
+  const suggestionCounts = tgEntitiesData?.suggestion_counts || {};
+  const archivedCount = tgEntitiesData?.archived_count ?? 0;
   const tgLoading = currentScope.telegramLoading;
   const tgError = currentScope.telegramError;
 
   useEffect(() => {
     setPage(0);
     setSelectedIds([]);
-  }, [accountKey, groupParam, search]);
+  }, [accountKey, typeParam, suggestionParam, groupParam, search]);
 
   useEffect(() => {
     setBulkBarVisible(
@@ -141,11 +150,13 @@ export default function TelegramControl() {
     }
   }, [tabParam, fetchTriagedMessages]);
 
-  const setGroup = (key) => {
+  const updateParams = (patch) => {
     const next = new URLSearchParams(searchParams);
     next.delete("tab");
-    if (!key || key === "ALL") next.delete("group");
-    else next.set("group", key);
+    for (const [k, v] of Object.entries(patch)) {
+      if (!v || v === "ALL") next.delete(k);
+      else next.set(k, v);
+    }
     setSearchParams(next);
   };
 
@@ -159,13 +170,29 @@ export default function TelegramControl() {
   const filteredEntities = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entities.filter((item) => {
+      if (typeParam !== "ALL" && item.display_type !== typeParam) return false;
+      if (suggestionParam === "ARCHIVED") {
+        if (!item.is_archived) return false;
+      } else if (
+        suggestionParam !== "ALL" &&
+        item.suggestion !== suggestionParam
+      ) {
+        return false;
+      }
       if (groupParam !== "ALL" && item.smart_category !== groupParam) return false;
       if (!q) return true;
-      return [item.name, item.username, item.last_message, item.entity_type]
+      return [
+        item.name,
+        item.username,
+        item.topic,
+        item.last_message,
+        item.display_type,
+        item.suggestion,
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
-  }, [entities, groupParam, search]);
+  }, [entities, typeParam, suggestionParam, groupParam, search]);
 
   const pagedEntities = useMemo(() => {
     const start = page * PAGE_SIZE;
@@ -179,15 +206,21 @@ export default function TelegramControl() {
     onOpen: (item) => setDetailItem({ type: tabParam, item }),
   });
 
-  const unnecessaryIds = useMemo(
-    () => entities.filter((e) => e.is_unnecessary).map((e) => e.id),
+  const leaveCandidates = useMemo(
+    () =>
+      entities.filter(
+        (e) =>
+          e.suggestion === "Leave" &&
+          e.display_type !== "Person" &&
+          e.entity_type !== "private"
+      ),
     [entities]
   );
 
-  const handleSelectAllUnnecessary = () => {
+  const handleSelectSuggestedLeave = () => {
     setTab("entities");
     setSelectMode(true);
-    setSelectedIds(unnecessaryIds);
+    setSelectedIds(leaveCandidates.map((e) => e.id));
   };
 
   const handleRefreshDialogs = async () => {
@@ -203,7 +236,9 @@ export default function TelegramControl() {
     try {
       await enqueueTelegramCall(() =>
         apiRequest(
-          `/api/triage/telegram?limit=15&account_key=${encodeURIComponent(accountKey)}`,
+          `/api/triage/telegram?limit=15&account_key=${encodeURIComponent(
+            accountKey
+          )}`,
           { method: "POST" }
         )
       );
@@ -219,6 +254,40 @@ export default function TelegramControl() {
     }
   };
 
+  const handleSuggestionOverride = async (item, suggestion) => {
+    if (!accountKey || !item) return;
+    if (
+      (item.display_type === "Person" || item.entity_type === "private") &&
+      suggestion === "Leave"
+    ) {
+      pushNotice("Person chats cannot be marked Leave.", "error");
+      return;
+    }
+
+    setOverrideBusy(true);
+    try {
+      const updated = await updateTelegramSuggestion({
+        accountKey,
+        dialogId: item.id,
+        suggestion,
+        reason: `Saved user override: ${suggestion}`,
+      });
+      setDetailItem((prev) =>
+        prev?.type === "entities" && prev.item.id === item.id
+          ? { type: "entities", item: { ...prev.item, ...updated } }
+          : prev
+      );
+      pushNotice(
+        `Saved "${suggestion}" for ${item.name} (preserved across resyncs).`,
+        "info"
+      );
+    } catch (err) {
+      pushNotice(err.message || "Failed to save suggestion.", "error");
+    } finally {
+      setOverrideBusy(false);
+    }
+  };
+
   const scheduleLeaveAfterConfirm = () => {
     if (!confirmLeaveTarget || !accountKey) return;
     const idsToLeave = confirmLeaveTarget.ids;
@@ -227,7 +296,7 @@ export default function TelegramControl() {
     const labelText =
       idsToLeave.length === 1
         ? `Leave "${removedSnapshot[0]?.name || idsToLeave[0]}"`
-        : `Leave ${idsToLeave.length} Telegram groups`;
+        : `Leave ${idsToLeave.length} Telegram dialogs`;
 
     setConfirmLeaveTarget(null);
 
@@ -265,7 +334,9 @@ export default function TelegramControl() {
 
         const failedEntries = res?.failed || [];
         if (failedEntries.length > 0) {
-          const failedSet = new Set(failedEntries.map((f) => Number(f.dialog_id)));
+          const failedSet = new Set(
+            failedEntries.map((f) => Number(f.dialog_id))
+          );
           const failedRows = removedSnapshot.filter((r) => failedSet.has(r.id));
           updateTelegramEntitiesLocal(targetAccountKey, (prev) => {
             const existingIds = new Set(prev.map((x) => x.id));
@@ -296,7 +367,8 @@ export default function TelegramControl() {
 
   const buildEntityActions = (item) => {
     const openUrl = getTelegramEntityUrl(item.username);
-    const canLeave = item.entity_type !== "private";
+    const canLeave =
+      item.display_type !== "Person" && item.entity_type !== "private";
     const actions = [];
 
     if (openUrl) {
@@ -318,7 +390,7 @@ export default function TelegramControl() {
             ids: [item.id],
             title: `Leave "${item.name}"?`,
             message:
-              "Leaving deletes this Telegram chat/channel from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+              "Leaving removes this Telegram dialog from your account. Confirming starts a 5-second Undo window before calling Telegram.",
           }),
       });
     }
@@ -334,14 +406,14 @@ export default function TelegramControl() {
   if (!accountKey) {
     return (
       <div className="space-y-4">
-        <PageHeader title="Control Center" />
+        <PageHeader title="Chats" />
         <section className="luna-card neu-card space-y-3 p-5">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4" style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-bold">Telegram session required</h3>
           </div>
           <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            No Telegram profile is active. Sign in once via terminal to create an isolated session before browsing dialogs:
+            Sign in once via terminal to create an isolated session before browsing chats:
           </p>
           <pre className="neu-inset font-mono-code overflow-x-auto p-3 text-xs">
             cd backend && python -m app.connectors.telegram_client
@@ -363,15 +435,17 @@ export default function TelegramControl() {
         title={
           tabParam === "messages"
             ? "Triaged Messages"
-            : groupParam === "ALL"
-              ? "Control Center"
-              : getSmartGroupMeta(groupParam).label
+            : typeParam !== "ALL"
+              ? `${typeParam}s`
+              : suggestionParam !== "ALL"
+                ? suggestionParam
+                : "Chats"
         }
         lastRefreshedAt={tgEntitiesData?.fetchedAt || currentScope.lastRefreshedAt}
         secondaryAction={
           tabParam === "entities"
             ? {
-                label: "Refresh Dialogs",
+                label: "Sync Dialogs",
                 onClick: handleRefreshDialogs,
                 disabled: tgLoading,
                 spinning: tgLoading,
@@ -385,14 +459,14 @@ export default function TelegramControl() {
         }
         primaryAction={
           tabParam === "entities"
-            ? unnecessaryIds.length > 0
+            ? leaveCandidates.length > 0
               ? {
-                  label: `Select Unnecessary (${unnecessaryIds.length})`,
+                  label: `Select Leave (${leaveCandidates.length})`,
                   icon: <CheckSquare className="h-3.5 w-3.5" />,
-                  onClick: handleSelectAllUnnecessary,
+                  onClick: handleSelectSuggestedLeave,
                 }
               : {
-                  label: tgLoading ? "Refreshing..." : "Refresh Dialogs",
+                  label: tgLoading ? "Syncing..." : "Sync Dialogs",
                   icon: (
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${tgLoading ? "animate-spin" : ""}`}
@@ -410,7 +484,7 @@ export default function TelegramControl() {
         }
       />
 
-      {/* Entities / Triaged Messages Tabs & Filters */}
+      {/* Tabs & Filter Chips */}
       <div className="luna-card neu-card space-y-3 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="neu-inset inline-flex gap-1 p-1">
@@ -427,13 +501,9 @@ export default function TelegramControl() {
                     : "var(--text-secondary)",
               }}
             >
-              Dialogs & Bots{" "}
+              All Chats{" "}
               <span className="luna-count ml-1 opacity-80">
-                {tgEntitiesData
-                  ? tgEntitiesData.hasMoreCap
-                    ? "300+"
-                    : tgEntitiesData.total
-                  : "—"}
+                {tgEntitiesData ? tgEntitiesData.total : "—"}
               </span>
             </button>
             <button
@@ -449,7 +519,7 @@ export default function TelegramControl() {
                     : "var(--text-secondary)",
               }}
             >
-              Messages{" "}
+              Unread Triage{" "}
               <span className="luna-count ml-1 opacity-80">
                 {currentScope.stats?.total_messages ?? "—"}
               </span>
@@ -491,7 +561,7 @@ export default function TelegramControl() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder={
               tabParam === "entities"
-                ? "Search groups, channels, bots, or contacts..."
+                ? "Search chats, topics, @usernames, or previews..."
                 : "Search triaged Telegram messages..."
             }
             className="luna-focus neu-inset tap-target w-full py-2 pr-3 pl-9 text-base md:min-h-[38px] md:text-sm"
@@ -500,52 +570,118 @@ export default function TelegramControl() {
         </div>
 
         {tabParam === "entities" && (
-          <div className="chip-scroll">
-            <button
-              type="button"
-              onClick={() => setGroup("ALL")}
-              className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
-              style={{
-                backgroundColor:
-                  groupParam === "ALL"
-                    ? "var(--primary)"
-                    : "var(--surface-secondary)",
-                color:
-                  groupParam === "ALL" ? "#FFFFFF" : "var(--text-secondary)",
-              }}
-            >
-              All{" "}
-              <span className="luna-count ml-1 opacity-80">
-                {tgEntitiesData
-                  ? tgEntitiesData.hasMoreCap
-                    ? "300+"
-                    : entities.length
-                  : "—"}
-              </span>
-            </button>
-
-            {SMART_GROUPS.map((grp) => {
-              const active = groupParam === grp.key;
-              return (
-                <button
-                  key={grp.key}
-                  type="button"
-                  onClick={() => setGroup(grp.key)}
-                  className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
-                  style={{
-                    backgroundColor: active
+          <div className="space-y-2">
+            {/* Dialog Type Filter Chips */}
+            <div className="chip-scroll" role="tablist" aria-label="Dialog type filter">
+              <button
+                type="button"
+                onClick={() => updateParams({ type: "ALL", group: "ALL" })}
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                style={{
+                  backgroundColor:
+                    typeParam === "ALL" && groupParam === "ALL"
                       ? "var(--primary)"
                       : "var(--surface-secondary)",
-                    color: active ? "#FFFFFF" : "var(--text-secondary)",
-                  }}
-                >
-                  {grp.label}{" "}
-                  <span className="luna-count ml-1 opacity-80">
-                    {smartCounts[grp.key] ?? (tgEntitiesData ? 0 : "—")}
-                  </span>
-                </button>
-              );
-            })}
+                  color:
+                    typeParam === "ALL" && groupParam === "ALL"
+                      ? "#FFFFFF"
+                      : "var(--text-secondary)",
+                }}
+              >
+                All{" "}
+                <span className="luna-count ml-1 opacity-80">
+                  {tgEntitiesData ? tgEntitiesData.total : "—"}
+                </span>
+              </button>
+
+              {TELEGRAM_TYPES.map((dtype) => {
+                const active = typeParam === dtype;
+                return (
+                  <button
+                    key={dtype}
+                    type="button"
+                    onClick={() => updateParams({ type: dtype, group: "ALL" })}
+                    className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--primary)"
+                        : "var(--surface-secondary)",
+                      color: active ? "#FFFFFF" : "var(--text-secondary)",
+                    }}
+                  >
+                    {dtype}{" "}
+                    <span className="luna-count ml-1 opacity-80">
+                      {typeCounts[dtype] ?? (tgEntitiesData ? 0 : "—")}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Suggestion & Archived Filter Chips */}
+            <div className="chip-scroll" role="tablist" aria-label="Suggestion filter">
+              <button
+                type="button"
+                onClick={() => updateParams({ suggestion: "ALL" })}
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                style={{
+                  backgroundColor:
+                    suggestionParam === "ALL"
+                      ? "var(--primary)"
+                      : "var(--surface-secondary)",
+                  color:
+                    suggestionParam === "ALL"
+                      ? "#FFFFFF"
+                      : "var(--text-secondary)",
+                }}
+              >
+                All suggestions
+              </button>
+
+              {TELEGRAM_SUGGESTIONS.map((sug) => {
+                const active = suggestionParam === sug;
+                return (
+                  <button
+                    key={sug}
+                    type="button"
+                    onClick={() => updateParams({ suggestion: sug })}
+                    className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor: active
+                        ? "var(--primary)"
+                        : "var(--surface-secondary)",
+                      color: active ? "#FFFFFF" : "var(--text-secondary)",
+                    }}
+                  >
+                    {sug}{" "}
+                    <span className="luna-count ml-1 opacity-80">
+                      {suggestionCounts[sug] ?? (tgEntitiesData ? 0 : "—")}
+                    </span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => updateParams({ suggestion: "ARCHIVED" })}
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                style={{
+                  backgroundColor:
+                    suggestionParam === "ARCHIVED"
+                      ? "var(--primary)"
+                      : "var(--surface-secondary)",
+                  color:
+                    suggestionParam === "ARCHIVED"
+                      ? "#FFFFFF"
+                      : "var(--text-secondary)",
+                }}
+              >
+                Archived{" "}
+                <span className="luna-count ml-1 opacity-80">
+                  {tgEntitiesData ? archivedCount : "—"}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -579,11 +715,14 @@ export default function TelegramControl() {
             </div>
           ) : pagedEntities.length === 0 ? (
             <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-              No Telegram dialogs match this filter.
+              No Telegram chats match this filter.
             </div>
           ) : (
             <div className="space-y-1">
               {pagedEntities.map((item, idx) => {
+                const isPerson =
+                  item.display_type === "Person" ||
+                  item.entity_type === "private";
                 const isSelected = selectedIds.includes(item.id);
                 const isRowFocused = focusedIndex === idx;
                 const rowActions = buildEntityActions(item);
@@ -597,7 +736,7 @@ export default function TelegramControl() {
                     }`}
                   >
                     <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                      {selectMode && item.entity_type !== "private" && (
+                      {selectMode && !isPerson && (
                         <button
                           type="button"
                           onClick={() =>
@@ -633,19 +772,34 @@ export default function TelegramControl() {
                       >
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="luna-badge luna-badge-secondary">
-                            {item.entity_type === "bot" ? (
+                            {item.display_type === "Bot" ? (
                               <Bot className="h-3 w-3" />
+                            ) : item.display_type === "Person" ? (
+                              <User className="h-3 w-3" />
                             ) : (
                               <Users className="h-3 w-3" />
                             )}
-                            <span>{item.entity_type}</span>
+                            <span>{item.display_type}</span>
                           </span>
                           <span className="luna-badge luna-badge-muted">
-                            {getSmartGroupMeta(item.smart_category).label}
+                            {item.topic}
                           </span>
-                          {item.is_unnecessary && (
-                            <span className="luna-badge luna-badge-primary">
-                              Leave suggested
+                          <span
+                            className={`luna-badge ${getSuggestionBadgeClass(
+                              item.suggestion
+                            )}`}
+                          >
+                            {item.suggestion}
+                          </span>
+                          {item.user_override && (
+                            <span className="luna-badge luna-badge-muted">
+                              Saved
+                            </span>
+                          )}
+                          {item.is_archived && (
+                            <span className="luna-badge luna-badge-muted">
+                              <Archive className="h-3 w-3" />
+                              <span>Archived</span>
                             </span>
                           )}
                           {item.unread_count > 0 && (
@@ -828,7 +982,7 @@ export default function TelegramControl() {
             <span>Prev</span>
           </button>
           <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
-            Page {page + 1} of {entityTotalPages}
+            Page {page + 1} of {entityTotalPages} · {filteredEntities.length} chats
           </span>
           <button
             type="button"
@@ -846,7 +1000,7 @@ export default function TelegramControl() {
         <div className="flex items-center justify-between gap-3 pt-1">
           <button
             type="button"
-            disabled={tgMsgPage === 0}
+            disabled={tgMsgPage === 0 || tgMsgLoading}
             onClick={() => setTgMsgPage((p) => Math.max(0, p - 1))}
             className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
           >
@@ -858,7 +1012,7 @@ export default function TelegramControl() {
           </span>
           <button
             type="button"
-            disabled={tgMsgPage + 1 >= msgTotalPages}
+            disabled={tgMsgPage + 1 >= msgTotalPages || tgMsgLoading}
             onClick={() => setTgMsgPage((p) => p + 1)}
             className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
           >
@@ -868,7 +1022,7 @@ export default function TelegramControl() {
         </div>
       )}
 
-      {/* Bulk Leave Floating Bar */}
+      {/* Multi-Select Floating Bulk Leave Bar */}
       <AnimatePresence>
         {tabParam === "entities" && selectMode && selectedIds.length > 0 && (
           <motion.div
@@ -894,9 +1048,9 @@ export default function TelegramControl() {
                 onClick={() =>
                   setConfirmLeaveTarget({
                     ids: selectedIds,
-                    title: `Leave ${selectedIds.length} Telegram groups?`,
+                    title: `Leave ${selectedIds.length} Telegram dialogs?`,
                     message:
-                      "Leaving deletes these Telegram dialogs from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+                      "Leaving removes these Telegram dialogs from your account. Confirming starts a 5-second Undo window before calling Telegram.",
                   })
                 }
                 className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary"
@@ -914,7 +1068,9 @@ export default function TelegramControl() {
         open={Boolean(actionSheetItem)}
         title={actionSheetItem?.name}
         subtitle={
-          actionSheetItem?.username ? `@${actionSheetItem.username}` : actionSheetItem?.entity_type
+          actionSheetItem?.username
+            ? `@${actionSheetItem.username}`
+            : actionSheetItem?.display_type
         }
         actions={actionSheetItem ? buildEntityActions(actionSheetItem) : []}
         onClose={() => setActionSheetItem(null)}
@@ -961,7 +1117,10 @@ export default function TelegramControl() {
                     {detailItem.item.name || detailItem.item.title}
                   </h3>
                   {detailItem.item.username && (
-                    <p className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
+                    <p
+                      className="font-mono-code text-xs"
+                      style={{ color: "var(--text-muted)" }}
+                    >
                       @{detailItem.item.username}
                     </p>
                   )}
@@ -994,23 +1153,24 @@ export default function TelegramControl() {
                         <span>Open in Telegram</span>
                       </a>
                     )}
-                    {detailItem.item.entity_type !== "private" && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmLeaveTarget({
-                            ids: [detailItem.item.id],
-                            title: `Leave "${detailItem.item.name}"?`,
-                            message:
-                              "Leaving deletes this Telegram chat/channel from your account. Confirming starts a 5-second Undo window before calling Telegram.",
-                          })
-                        }
-                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>Leave</span>
-                      </button>
-                    )}
+                    {detailItem.item.display_type !== "Person" &&
+                      detailItem.item.entity_type !== "private" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmLeaveTarget({
+                              ids: [detailItem.item.id],
+                              title: `Leave "${detailItem.item.name}"?`,
+                              message:
+                                "Leaving removes this Telegram dialog from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+                            })
+                          }
+                          className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          <span>Leave</span>
+                        </button>
+                      )}
                     <button
                       type="button"
                       onClick={() => copyToClipboard(detailItem.item.id, pushNotice)}
@@ -1021,14 +1181,67 @@ export default function TelegramControl() {
                     </button>
                   </div>
 
+                  {/* Suggestion Override Controls (survive resyncs) */}
+                  <div className="luna-card-muted space-y-2.5 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">Suggestion</span>
+                      {detailItem.item.user_override && (
+                        <span className="luna-badge luna-badge-primary">
+                          Saved override
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {TELEGRAM_SUGGESTIONS.map((sug) => {
+                        const isPerson =
+                          detailItem.item.display_type === "Person" ||
+                          detailItem.item.entity_type === "private";
+                        if (isPerson && sug === "Leave") return null;
+                        const active = detailItem.item.suggestion === sug;
+                        return (
+                          <button
+                            key={sug}
+                            type="button"
+                            disabled={overrideBusy}
+                            onClick={() =>
+                              handleSuggestionOverride(detailItem.item, sug)
+                            }
+                            className="luna-focus neu-button tap-target-sm-md px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                            style={{
+                              backgroundColor: active
+                                ? "var(--primary)"
+                                : "var(--surface-secondary)",
+                              color: active ? "#FFFFFF" : "var(--text-primary)",
+                            }}
+                          >
+                            {sug}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p style={{ color: "var(--text-secondary)" }}>
+                      {detailItem.item.suggestion_reason}
+                    </p>
+                  </div>
+
                   <div className="luna-card-muted space-y-2 p-4">
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Smart group:</span>{" "}
-                      <span>{getSmartGroupMeta(detailItem.item.smart_category).label}</span>
+                      <span style={{ color: "var(--text-muted)" }}>Type:</span>{" "}
+                      <span>{detailItem.item.display_type}</span>
                     </div>
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Type:</span>{" "}
-                      <span>{detailItem.item.entity_type}</span>
+                      <span style={{ color: "var(--text-muted)" }}>Topic:</span>{" "}
+                      <span>{detailItem.item.topic}</span>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Unread:</span>{" "}
+                      <span className="font-mono-code">
+                        {detailItem.item.unread_count ?? 0}
+                      </span>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Archived:</span>{" "}
+                      <span>{detailItem.item.is_archived ? "Yes" : "No"}</span>
                     </div>
                     <div>
                       <span style={{ color: "var(--text-muted)" }}>Dialog ID:</span>{" "}
@@ -1037,7 +1250,10 @@ export default function TelegramControl() {
                   </div>
 
                   {detailItem.item.last_message && (
-                    <div className="neu-inset p-3 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+                    <div
+                      className="neu-inset p-3 leading-relaxed break-words"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
                       {detailItem.item.last_message}
                     </div>
                   )}
@@ -1048,13 +1264,21 @@ export default function TelegramControl() {
                     {detailItem.item.ai_summary || "No summary."}
                   </p>
                   <div className="luna-card-muted space-y-1.5 p-4">
-                    <div>{detailItem.item.reasoning || "No reasoning recorded."}</div>
-                    <div className="font-mono-code pt-2" style={{ color: "var(--text-muted)" }}>
+                    <div>
+                      {detailItem.item.reasoning || "No reasoning recorded."}
+                    </div>
+                    <div
+                      className="font-mono-code pt-2"
+                      style={{ color: "var(--text-muted)" }}
+                    >
                       Received: {formatShortDate(detailItem.item.received_at)}
                     </div>
                   </div>
                   {detailItem.item.snippet && (
-                    <p className="neu-inset p-3 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+                    <p
+                      className="neu-inset p-3 leading-relaxed break-words"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
                       {detailItem.item.snippet}
                     </p>
                   )}

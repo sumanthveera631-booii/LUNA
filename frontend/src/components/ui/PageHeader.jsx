@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { Link } from "react-router-dom";
 import { useLunaData } from "../../context/LunaDataContext.jsx";
 import { useProfiles } from "../../context/ProfileContext.jsx";
 import { formatRelativeTime } from "../../lib/categories.js";
@@ -37,9 +38,10 @@ export function PageHeader({
           <span className="luna-badge luna-badge-primary">
             {activePlatform === "gmail" ? "Gmail" : "Telegram"}
           </span>
-          <span
-            className="luna-badge luna-badge-muted max-w-[200px] sm:max-w-[260px]"
-            title={profileLabel}
+          <Link
+            to="/settings"
+            className="luna-focus luna-badge luna-badge-muted max-w-[200px] sm:max-w-[260px]"
+            title={`${profileLabel} — manage in Settings`}
           >
             <span
               className={`luna-pulse-dot shrink-0 ${
@@ -47,7 +49,7 @@ export function PageHeader({
               }`}
             />
             <span className="truncate">{profileLabel}</span>
-          </span>
+          </Link>
         </div>
 
         <p

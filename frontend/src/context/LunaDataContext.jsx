@@ -42,6 +42,7 @@ const LunaDataContext = createContext({
   flushPendingActions: async () => {},
   runGmailBulkWithLimit: async () => ({ succeeded: [], failed: [] }),
   updateTelegramEntitiesLocal: () => {},
+  updateTelegramSuggestion: async () => null,
   adjustApprovalCountLocal: () => {},
   adjustStatsLocal: () => {},
 });
@@ -126,7 +127,7 @@ export function LunaDataProvider({ children }) {
         if (!alive) return;
         setHealthState({
           connected: Boolean(health?.status === "ok" && health?.db_connected),
-          label: health?.db_connected ? "Live Sync" : "DB Offline",
+          label: health?.db_connected ? "Connected" : "DB Offline",
         });
       } catch {
         if (!alive) return;
@@ -241,16 +242,20 @@ export function LunaDataProvider({ children }) {
       try {
         const res = await enqueueTelegramCall(() =>
           apiRequest(
-            `/api/telegram/entities?limit=300&account_key=${encodeURIComponent(accountKey)}`
+            `/api/telegram/entities?account_key=${encodeURIComponent(
+              accountKey
+            )}&refresh=${force ? "true" : "false"}`
           )
         );
         const entities = res?.entities || [];
         const payload = {
           account_key: res?.account_key || accountKey,
           entities,
+          type_counts: res?.type_counts || {},
+          suggestion_counts: res?.suggestion_counts || {},
           smart_counts: res?.smart_counts || {},
+          archived_count: res?.archived_count ?? 0,
           total: res?.total ?? entities.length,
-          hasMoreCap: entities.length >= 300 || (res?.total ?? 0) >= 300,
           fetchedAt: Date.now(),
         };
 
@@ -284,31 +289,75 @@ export function LunaDataProvider({ children }) {
     }
   }, [activePlatform, activeAccountKey, refreshStats, loadTelegramEntities]);
 
+  const recomputeTelegramMeta = (entitiesList) => {
+    const typeCounts = { Group: 0, Channel: 0, Bot: 0, Person: 0 };
+    const suggestionCounts = { Keep: 0, Review: 0, Leave: 0 };
+    const smartCounts = {};
+    let archivedCount = 0;
+    for (const item of entitiesList) {
+      if (item.display_type) {
+        typeCounts[item.display_type] = (typeCounts[item.display_type] || 0) + 1;
+      }
+      if (item.suggestion) {
+        suggestionCounts[item.suggestion] =
+          (suggestionCounts[item.suggestion] || 0) + 1;
+      }
+      if (item.smart_category) {
+        smartCounts[item.smart_category] =
+          (smartCounts[item.smart_category] || 0) + 1;
+      }
+      if (item.is_archived) archivedCount += 1;
+    }
+    return {
+      type_counts: typeCounts,
+      suggestion_counts: suggestionCounts,
+      smart_counts: smartCounts,
+      archived_count: archivedCount,
+      total: entitiesList.length,
+    };
+  };
+
   const updateTelegramEntitiesLocal = useCallback(
     (accountKey, updater) => {
       const targetScope = makeScopeKey("telegram", accountKey);
       patchScope(targetScope, (cur) => {
         if (!cur.telegramEntities) return cur;
         const nextEntities = updater(cur.telegramEntities.entities);
-        const smartCounts = {};
-        for (const item of nextEntities) {
-          smartCounts[item.smart_category] =
-            (smartCounts[item.smart_category] || 0) + 1;
-        }
         return {
           ...cur,
           telegramEntities: {
             ...cur.telegramEntities,
             entities: nextEntities,
-            smart_counts: smartCounts,
-            total: nextEntities.length,
-            hasMoreCap:
-              cur.telegramEntities.hasMoreCap && nextEntities.length >= 300,
+            ...recomputeTelegramMeta(nextEntities),
           },
         };
       });
     },
     [patchScope]
+  );
+
+  const updateTelegramSuggestion = useCallback(
+    async ({ accountKey = activeAccountKey, dialogId, suggestion, reason = "" }) => {
+      if (!accountKey) return null;
+      const updated = await apiRequest(
+        `/api/telegram/dialogs/${encodeURIComponent(dialogId)}/suggestion`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            account_key: accountKey,
+            suggestion,
+            reason: reason || undefined,
+          }),
+        }
+      );
+      updateTelegramEntitiesLocal(accountKey, (list) =>
+        list.map((item) =>
+          Number(item.id) === Number(dialogId) ? { ...item, ...updated } : item
+        )
+      );
+      return updated;
+    },
+    [activeAccountKey, updateTelegramEntitiesLocal]
   );
 
   const adjustApprovalCountLocal = useCallback(
@@ -519,6 +568,7 @@ export function LunaDataProvider({ children }) {
         flushPendingActions,
         runGmailBulkWithLimit,
         updateTelegramEntitiesLocal,
+        updateTelegramSuggestion,
         adjustApprovalCountLocal,
         adjustStatsLocal,
         pushNotice,

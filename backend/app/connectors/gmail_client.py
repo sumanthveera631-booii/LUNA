@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr, parsedate_to_datetime
 import logging
 from pathlib import Path
+import time
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -16,6 +17,7 @@ from app.connectors.profile_manager import (
     register_profile,
     resolve_profile,
 )
+from app.db.schema_guard import SchemaIncompleteError, is_missing_schema_exception
 from app.db.supabase_client import get_existing_external_ids, supabase
 
 logger = logging.getLogger(__name__)
@@ -35,7 +37,21 @@ PRIMARY_CATEGORIES = (
     "SPAM_SUSPICIOUS",
 )
 
+GMAIL_CATEGORY_GROUPS = {
+    "NEEDS_ATTENTION": ("IMPORTANT", "PERSONAL"),
+    "RECORDS": ("TRANSACTIONS",),
+    "CAN_CLEAN_UP": ("NEWSLETTERS", "COMMERCIAL", "LOW_PRIORITY", "SPAM_SUSPICIOUS"),
+}
+
 PRIORITY_TO_URGENCY = {"HIGH": 5, "MEDIUM": 3, "LOW": 1}
+
+FOLDER_QUERIES = {
+    "ALL": (None, True),
+    "INBOX": ("in:inbox", False),
+    "SENT": ("in:sent", False),
+    "SPAM": ("in:spam", True),
+    "TRASH": ("in:trash", True),
+}
 
 
 def _require_supabase():
@@ -198,7 +214,20 @@ def _parse_received_at(date_header: str, internal_date_ms: str | None) -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def extract_email_data(service, gmail_id: str) -> dict:
+def _derive_gmail_folder(label_ids: list[str], fallback: str = "INBOX") -> str:
+    labels = {str(lbl).upper() for lbl in (label_ids or [])}
+    if "TRASH" in labels:
+        return "TRASH"
+    if "SPAM" in labels:
+        return "SPAM"
+    if "SENT" in labels and "INBOX" not in labels:
+        return "SENT"
+    if "INBOX" in labels:
+        return "INBOX"
+    return fallback if fallback in {"INBOX", "SENT", "SPAM", "TRASH"} else "ARCHIVE"
+
+
+def extract_email_data(service, gmail_id: str, fallback_folder: str = "INBOX") -> dict:
     """Extract normalized metadata from Gmail while preserving read/inbox state."""
     message = (
         service.users()
@@ -226,6 +255,9 @@ def extract_email_data(service, gmail_id: str) -> dict:
         "title": headers.get("subject", "(No subject)"),
         "snippet": message.get("snippet", ""),
         "headers": headers,
+        "gmail_labels": label_ids,
+        "folder": _derive_gmail_folder(label_ids, fallback=fallback_folder),
+        "history_id": str(message.get("historyId") or "") or None,
         "is_read": "UNREAD" not in label_ids,
         "received_at": _parse_received_at(
             headers.get("date", ""), message.get("internalDate")
@@ -263,13 +295,53 @@ def get_existing_message(external_id: str, account_key: str) -> dict | None:
     return res.data[0] if res.data else None
 
 
+def _build_metadata_payload(email_data: dict, account_key: str) -> dict:
+    """Build an unclassified metadata-first row for messages."""
+    return {
+        "platform": "gmail",
+        "source": "gmail",
+        "account_key": account_key,
+        "external_id": email_data["external_id"],
+        "sender_name": email_data["sender_name"],
+        "sender_handle": email_data["sender_handle"],
+        "title": email_data["title"],
+        "snippet": email_data.get("snippet", ""),
+        "ai_summary": "",
+        "category": "LOW_PRIORITY",
+        "subcategory": None,
+        "secondary_labels": [],
+        "urgency_score": 1,
+        "priority": "LOW",
+        "confidence": None,
+        "reasoning": "",
+        "action_required": False,
+        "deadline": None,
+        "suggested_action": "",
+        "classification_status": "PENDING",
+        "folder": email_data.get("folder", "INBOX"),
+        "gmail_labels": email_data.get("gmail_labels", []),
+        "history_id": email_data.get("history_id"),
+        "deletion_eligible": False,
+        "keep_permanent": False,
+        "deletion_status": "NONE",
+        "deletion_scheduled_at": None,
+        "is_read": bool(email_data.get("is_read", False)),
+        "received_at": email_data["received_at"],
+        "reminder_stage": 0,
+    }
+
+
 def save_message(
     email_data: dict, decision: dict, retention_days: int, account_key: str
 ) -> dict:
     """Insert a classified Gmail message record stamped with account_key."""
     db = _require_supabase()
     now = datetime.now(timezone.utc)
-    deletion_eligible = bool(decision.get("deletion_eligible", False))
+    folder = email_data.get("folder", "INBOX")
+    is_cleanup_blocked_folder = folder in {"SENT", "SPAM", "TRASH"}
+    deletion_eligible = bool(
+        decision.get("deletion_eligible", False) and not is_cleanup_blocked_folder
+    )
     priority = decision.get("suggested_priority", "LOW")
 
     payload = {
@@ -292,6 +364,10 @@ def save_message(
         "action_required": bool(decision.get("action_required", False)),
         "deadline": decision.get("deadline"),
         "suggested_action": decision.get("suggested_action", ""),
+        "classification_status": "CLASSIFIED",
+        "folder": folder,
+        "gmail_labels": email_data.get("gmail_labels", []),
+        "history_id": email_data.get("history_id"),
         "deletion_eligible": deletion_eligible,
         "keep_permanent": False,
         "deletion_status": "PENDING_REVIEW" if deletion_eligible else "NONE",
@@ -517,30 +593,24 @@ def triage_unread_emails(
     return counts
 
 
-def _is_missing_scan_jobs_account_key_error(exc: Exception) -> bool:
-    """Detect PostgreSQL 42703 when scan_jobs.account_key migration has not been run yet."""
-    msg = str(exc).lower()
-    return ("42703" in msg or "does not exist" in msg) and "account_key" in msg
-
-
-def _get_or_create_scan_job(account_key: str) -> dict:
-    """Resume the latest active/paused Gmail scan job for account_key or start a new one."""
+def _get_or_create_scan_job(account_key: str, folder: str = "ALL") -> dict:
+    """Resume the latest active/paused Gmail scan job for (account_key, folder) or start a new one."""
     db = _require_supabase()
+    clean_folder = folder.upper() if folder in FOLDER_QUERIES else "ALL"
     try:
         latest = (
             db.table("scan_jobs")
             .select("*")
             .eq("platform", "gmail")
             .eq("account_key", account_key)
+            .eq("folder", clean_folder)
             .order("started_at", desc=True)
             .limit(1)
             .execute()
         )
     except Exception as exc:
-        if _is_missing_scan_jobs_account_key_error(exc):
-            raise RuntimeError(
-                "Database migration required: run backend/migrations/001_add_account_key_to_scan_jobs.sql in Supabase SQL Editor."
-            ) from exc
+        if is_missing_schema_exception(exc):
+            raise SchemaIncompleteError(["scan_jobs.account_key"]) from exc
         raise
 
     if latest.data:
@@ -562,12 +632,14 @@ def _get_or_create_scan_job(account_key: str) -> dict:
                 {
                     "platform": "gmail",
                     "account_key": account_key,
+                    "folder": clean_folder,
                     "next_page_token": None,
                     "status": "RUNNING",
                     "total_processed": 0,
                     "total_classified": 0,
                     "total_skipped": 0,
                     "total_failed": 0,
+                    "total_discovered": 0,
                     "started_at": now,
                     "updated_at": now,
                 }
@@ -575,32 +647,37 @@ def _get_or_create_scan_job(account_key: str) -> dict:
             .execute()
         )
     except Exception as exc:
-        if _is_missing_scan_jobs_account_key_error(exc):
-            raise RuntimeError(
-                "Database migration required: run backend/migrations/001_add_account_key_to_scan_jobs.sql in Supabase SQL Editor."
-            ) from exc
+        if is_missing_schema_exception(exc):
+            raise SchemaIncompleteError(["scan_jobs.account_key"]) from exc
         raise
     return created.data[0]
 
 
 def run_historical_scan(
-    batch_size: int = 25, account_key: str | None = None
+    batch_size: int = 25,
+    account_key: str | None = None,
+    folder: str = "ALL",
 ) -> dict:
-    """Scan a batch of inbox emails for the requested or active Gmail profile."""
+    """Resumable per-account metadata sync across ALL Gmail mail (incl. Sent, Spam, Trash)."""
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size must be between 1 and 100.")
 
+    clean_folder = (folder or "ALL").upper()
+    if clean_folder not in FOLDER_QUERIES:
+        raise ValueError(f"Unsupported folder: {folder}")
+
     db = _require_supabase()
     service, resolved_key = get_gmail_service(account_key=account_key)
-    label_cache = _fetch_label_map(service)
-    retention_days = _get_retention_days()
-    job = _get_or_create_scan_job(resolved_key)
+    job = _get_or_create_scan_job(resolved_key, folder=clean_folder)
 
+    query_str, include_spam_trash = FOLDER_QUERIES[clean_folder]
     list_kwargs = {
         "userId": "me",
-        "q": "in:inbox",
         "maxResults": batch_size,
+        "includeSpamTrash": include_spam_trash,
     }
+    if query_str:
+        list_kwargs["q"] = query_str
     if job.get("next_page_token"):
         list_kwargs["pageToken"] = job["next_page_token"]
 
@@ -624,10 +701,12 @@ def run_historical_scan(
     )
 
     batch_processed = 0
-    batch_classified = 0
+    batch_saved = 0
     batch_skipped = 0
     batch_failed = 0
     errors = []
+    rows_to_insert = []
+    latest_history_id = job.get("history_id")
 
     for msg_ref in msg_refs:
         gmail_id = msg_ref["id"]
@@ -637,58 +716,184 @@ def run_historical_scan(
             continue
 
         try:
-            _, skipped = _classify_and_store_message(
-                service,
-                gmail_id,
-                resolved_key,
-                label_cache,
-                retention_days,
-                "HISTORICAL_CLASSIFIED",
-                skip_existing_check=True,
+            fallback_folder = "INBOX" if clean_folder == "ALL" else clean_folder
+            email_data = extract_email_data(
+                service, gmail_id, fallback_folder=fallback_folder
             )
-            if skipped:
-                batch_skipped += 1
-            else:
-                existing_ids.add(gmail_id)
-                batch_classified += 1
+            if email_data.get("history_id"):
+                latest_history_id = email_data["history_id"]
+            rows_to_insert.append(_build_metadata_payload(email_data, resolved_key))
+            existing_ids.add(gmail_id)
         except Exception as exc:
-            logger.exception("Historical scan error on %s", gmail_id)
+            logger.exception("Historical metadata sync error on %s", gmail_id)
             batch_failed += 1
             errors.append({"gmail_id": gmail_id, "error": str(exc)})
             log_audit(
                 action_type="SCAN_ERROR",
-                target_summary=f"Failed message {gmail_id}",
+                target_summary=f"Failed metadata sync {gmail_id}",
                 reasoning=str(exc),
                 account_key=resolved_key,
-                details={"external_id": gmail_id},
+                details={"external_id": gmail_id, "folder": clean_folder},
             )
+
+    if rows_to_insert:
+        db.table("messages").insert(rows_to_insert).execute()
+        batch_saved = len(rows_to_insert)
 
     next_page_token = listing.get("nextPageToken")
     new_status = "PAUSED" if next_page_token else "COMPLETED"
     totals = {
         "total_processed": (job.get("total_processed") or 0) + batch_processed,
-        "total_classified": (job.get("total_classified") or 0) + batch_classified,
+        "total_discovered": (job.get("total_discovered") or 0) + batch_saved,
+        "total_classified": job.get("total_classified") or 0,
         "total_skipped": (job.get("total_skipped") or 0) + batch_skipped,
         "total_failed": (job.get("total_failed") or 0) + batch_failed,
         "next_page_token": next_page_token,
+        "history_id": latest_history_id,
         "status": new_status,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
     db.table("scan_jobs").update(totals).eq("id", job["id"]).execute()
 
+    if latest_history_id:
+        db.table("luna_profiles").update(
+            {
+                "history_id": latest_history_id,
+                "last_sync_at": datetime.now(timezone.utc).isoformat(),
+                "sync_status": "SYNCED",
+                "sync_error": None,
+            }
+        ).eq("platform", "gmail").eq("account_key", resolved_key).execute()
+
     return {
         "job_id": job["id"],
         "account_key": resolved_key,
+        "folder": clean_folder,
         "status": new_status,
         "has_more": bool(next_page_token),
         "batch": {
             "processed": batch_processed,
-            "classified": batch_classified,
+            "saved_metadata": batch_saved,
+            "classified": 0,
             "skipped": batch_skipped,
             "failed": batch_failed,
         },
         **totals,
+        "errors": errors,
+    }
+
+
+def classify_pending_gmail(
+    batch_size: int = 15, account_key: str | None = None
+) -> dict:
+    """Classify PENDING metadata-first Gmail rows in quota-aware batches."""
+    if not 1 <= batch_size <= 50:
+        raise ValueError("batch_size must be between 1 and 50.")
+
+    db = _require_supabase()
+    service, resolved_key = get_gmail_service(account_key=account_key)
+    label_cache = _fetch_label_map(service)
+    retention_days = _get_retention_days()
+
+    pending_rows = (
+        db.table("messages")
+        .select("*")
+        .eq("platform", "gmail")
+        .eq("account_key", resolved_key)
+        .eq("classification_status", "PENDING")
+        .order("received_at", desc=True)
+        .limit(batch_size)
+        .execute()
+        .data
+        or []
+    )
+
+    classified = 0
+    failed = 0
+    quota_paused = False
+    now = datetime.now(timezone.utc)
+    errors = []
+
+    for index, row in enumerate(pending_rows):
+        folder = row.get("folder") or "INBOX"
+        email_input = {
+            "external_id": row.get("external_id", ""),
+            "sender_name": row.get("sender_name", ""),
+            "sender_handle": row.get("sender_handle", ""),
+            "title": row.get("title", ""),
+            "snippet": row.get("snippet", ""),
+            "received_at": row.get("received_at", ""),
+            "headers": {},
+        }
+        try:
+            decision = classify_message(email_input)
+            is_cleanup_blocked = folder in {"SENT", "SPAM", "TRASH"}
+            deletion_eligible = bool(
+                decision.get("deletion_eligible", False) and not is_cleanup_blocked
+            )
+            priority = decision.get("suggested_priority", "LOW")
+            updates = {
+                "category": decision["primary_category"],
+                "subcategory": decision.get("subcategory"),
+                "secondary_labels": decision.get("secondary_labels", []),
+                "ai_summary": decision.get("ai_summary", ""),
+                "confidence": decision.get("confidence"),
+                "reasoning": decision.get("reasoning", ""),
+                "action_required": bool(decision.get("action_required", False)),
+                "deadline": decision.get("deadline"),
+                "suggested_action": decision.get("suggested_action", ""),
+                "priority": priority,
+                "urgency_score": PRIORITY_TO_URGENCY.get(priority, 2),
+                "classification_status": "CLASSIFIED",
+                "deletion_eligible": deletion_eligible,
+                "deletion_status": "PENDING_REVIEW" if deletion_eligible else "NONE",
+                "deletion_scheduled_at": (
+                    (now + timedelta(days=retention_days)).isoformat()
+                    if deletion_eligible
+                    else None
+                ),
+            }
+
+            if folder not in {"SPAM", "TRASH"} and row.get("external_id"):
+                apply_classification_labels(
+                    service, row["external_id"], decision, label_cache
+                )
+
+            db.table("messages").update(updates).eq("id", row["id"]).execute()
+            create_reminder_if_needed(row["id"], decision)
+            classified += 1
+
+            # Quota-aware spacing when Gemini LLM was invoked
+            if "Heuristic" not in str(decision.get("reasoning", "")) and index < len(pending_rows) - 1:
+                time.sleep(0.25)
+        except Exception as exc:
+            msg_str = str(exc).upper()
+            if "429" in msg_str or "RESOURCE_EXHAUSTED" in msg_str:
+                quota_paused = True
+                errors.append({"message_id": row["id"], "error": str(exc)})
+                break
+            failed += 1
+            errors.append({"message_id": row["id"], "error": str(exc)})
+            db.table("messages").update({"classification_status": "FAILED"}).eq(
+                "id", row["id"]
+            ).execute()
+
+    if classified > 0 or failed > 0:
+        log_audit(
+            action_type="BATCH_CLASSIFIED",
+            target_summary=f"Classified {classified}/{len(pending_rows)} pending emails",
+            reasoning="Quota-aware batch classification over synced metadata.",
+            account_key=resolved_key,
+            details={"classified": classified, "failed": failed, "quota_paused": quota_paused},
+        )
+
+    return {
+        "account_key": resolved_key,
+        "attempted": len(pending_rows),
+        "classified": classified,
+        "failed": failed,
+        "quota_paused": quota_paused,
         "errors": errors,
     }
 
@@ -715,7 +920,9 @@ def restore_gmail_message(external_id: str, account_key: str | None = None) -> d
     )
 
 
-def get_latest_scan_status(account_key: str | None = None) -> dict | None:
+def get_latest_scan_status(
+    account_key: str | None = None, folder: str | None = None
+) -> dict | None:
     """Return the most recent Gmail scan_jobs row for a specific or active account."""
     db = _require_supabase()
     target_key = account_key.strip() if account_key is not None else None
@@ -727,21 +934,18 @@ def get_latest_scan_status(account_key: str | None = None) -> dict | None:
         return None
 
     try:
-        res = (
+        q = (
             db.table("scan_jobs")
             .select("*")
             .eq("platform", "gmail")
             .eq("account_key", target_key)
-            .order("started_at", desc=True)
-            .limit(1)
-            .execute()
         )
+        if folder and folder.upper() in FOLDER_QUERIES:
+            q = q.eq("folder", folder.upper())
+        res = q.order("started_at", desc=True).limit(1).execute()
     except Exception as exc:
-        if _is_missing_scan_jobs_account_key_error(exc):
-            logger.warning(
-                "scan_jobs.account_key column missing; run backend/migrations/001_add_account_key_to_scan_jobs.sql"
-            )
-            return None
+        if is_missing_schema_exception(exc):
+            raise SchemaIncompleteError(["scan_jobs.account_key"]) from exc
         raise
 
     row = res.data[0] if res.data else None
@@ -751,7 +955,7 @@ def get_latest_scan_status(account_key: str | None = None) -> dict | None:
 
 
 def handle_cleanup_decision(message_id: str, action: str) -> dict:
-    """Apply APPROVE (trash), REJECT, or KEEP decision on a commercial email."""
+    """Apply APPROVE (trash), REJECT, or KEEP decision on an eligible classified email."""
     db = _require_supabase()
     res = (
         db.table("messages")
@@ -767,6 +971,10 @@ def handle_cleanup_decision(message_id: str, action: str) -> dict:
     account_key = msg.get("account_key")
 
     if action == "APPROVE":
+        if msg.get("folder") == "SENT":
+            raise ValueError("Sent mail cannot be trashed by cleanup.")
+        if msg.get("classification_status") == "PENDING":
+            raise ValueError("Unclassified mail cannot be trashed before classification.")
         if msg.get("platform") == "gmail" and msg.get("external_id"):
             trash_gmail_message(msg["external_id"], account_key=account_key)
         updates = {
@@ -787,7 +995,7 @@ def handle_cleanup_decision(message_id: str, action: str) -> dict:
         reason = "User rejected commercial cleanup recommendation."
     elif action == "KEEP":
         updates = {
-            "deletion_status": "KEPT",
+            "deletion_status": "REJECTED",
             "deletion_eligible": False,
             "keep_permanent": True,
             "deletion_scheduled_at": None,
@@ -875,8 +1083,25 @@ def _count_messages(
     for col, val in filters.items():
         if col == "deletion_scheduled_not_null" and val:
             q = q.not_.is_("deletion_scheduled_at", "null")
+        elif col == "classified_only" and val:
+            q = q.eq("classification_status", "CLASSIFIED")
+        elif col == "not_sent" and val:
+            q = q.not_.eq("folder", "SENT")
         else:
             q = q.eq(col, val)
+    return q.execute().count or 0
+
+
+def _count_telegram_dialogs(account_keys: list[str] | None = None, **filters) -> int:
+    db = _require_supabase()
+    q = db.table("telegram_dialogs").select("id", count="exact", head=True)
+    if account_keys:
+        if len(account_keys) == 1:
+            q = q.eq("account_key", account_keys[0])
+        else:
+            q = q.in_("account_key", account_keys)
+    for col, val in filters.items():
+        q = q.eq(col, val)
     return q.execute().count or 0
 
 
@@ -885,7 +1110,7 @@ def get_system_stats(
     platform: str | None = None,
     account_key: str | None = None,
 ) -> dict:
-    """Aggregate category counts and cleanup queue metrics scoped to platform & account_key."""
+    """Aggregate category, group, folder, cleanup, and dialog metrics scoped to platform & account_key."""
     scoped_keys = list(
         dict.fromkeys(
             k.strip()
@@ -895,12 +1120,40 @@ def get_system_stats(
     ) or None
 
     total_messages = _count_messages(account_keys=scoped_keys, platform=platform)
+    classified_count = _count_messages(
+        account_keys=scoped_keys, platform=platform, classification_status="CLASSIFIED"
+    )
+    unclassified_count = _count_messages(
+        account_keys=scoped_keys, platform=platform, classification_status="PENDING"
+    )
     category_counts = {
-        cat: _count_messages(account_keys=scoped_keys, platform=platform, category=cat)
+        cat: _count_messages(
+            account_keys=scoped_keys,
+            platform=platform,
+            category=cat,
+            classified_only=True,
+        )
         for cat in PRIMARY_CATEGORIES
     }
+    group_counts = {
+        grp: sum(category_counts.get(cat, 0) for cat in cats)
+        for grp, cats in GMAIL_CATEGORY_GROUPS.items()
+    }
+    folder_counts = (
+        {
+            folder: _count_messages(
+                account_keys=scoped_keys, platform="gmail", folder=folder
+            )
+            for folder in ("INBOX", "SENT", "SPAM", "TRASH")
+        }
+        if platform != "telegram"
+        else {}
+    )
     pending_deletions = _count_messages(
         account_keys=scoped_keys, platform=platform, deletion_status="PENDING_REVIEW"
+    )
+    approved_deletions = _count_messages(
+        account_keys=scoped_keys, platform=platform, deletion_status="APPROVED"
     )
     scheduled_cleanups = _count_messages(
         account_keys=scoped_keys,
@@ -913,7 +1166,23 @@ def get_system_stats(
     )
 
     latest_scan = None
-    if platform != "telegram":
+    telegram_stats = None
+    if platform == "telegram":
+        telegram_stats = {
+            "total_dialogs": _count_telegram_dialogs(account_keys=scoped_keys),
+            "archived_count": _count_telegram_dialogs(
+                account_keys=scoped_keys, is_archived=True
+            ),
+            "suggestion_counts": {
+                s: _count_telegram_dialogs(account_keys=scoped_keys, suggestion=s)
+                for s in ("Keep", "Review", "Leave")
+            },
+            "type_counts": {
+                t: _count_telegram_dialogs(account_keys=scoped_keys, display_type=t)
+                for t in ("Group", "Channel", "Bot", "Person")
+            },
+        }
+    else:
         if scoped_keys and len(scoped_keys) == 1:
             latest_scan = get_latest_scan_status(account_key=scoped_keys[0])
         elif scoped_keys:
@@ -932,13 +1201,9 @@ def get_system_stats(
                 if candidate and candidate.get("account_key") in scoped_keys:
                     latest_scan = candidate
             except Exception as exc:
-                if _is_missing_scan_jobs_account_key_error(exc):
-                    logger.warning(
-                        "scan_jobs.account_key column missing; run backend/migrations/001_add_account_key_to_scan_jobs.sql"
-                    )
-                    latest_scan = None
-                else:
-                    raise
+                if is_missing_schema_exception(exc):
+                    raise SchemaIncompleteError(["scan_jobs.account_key"]) from exc
+                raise
         else:
             latest_scan = get_latest_scan_status()
 
@@ -946,10 +1211,16 @@ def get_system_stats(
 
     return {
         "total_messages": total_messages,
+        "classified_count": classified_count,
+        "unclassified_count": unclassified_count,
         "category_counts": category_counts,
+        "group_counts": group_counts,
+        "folder_counts": folder_counts,
         "pending_deletions": pending_deletions,
+        "approved_deletions": approved_deletions,
         "scheduled_cleanups": scheduled_cleanups,
         "trashed_count": trashed_count,
         "scan_failures": scan_failures,
         "latest_scan": latest_scan,
+        "telegram_stats": telegram_stats,
     }

@@ -119,6 +119,8 @@ export default function CleanupApprovals() {
           .eq("platform", "gmail")
           .eq("account_key", activeAccountKey)
           .eq("category", "COMMERCIAL")
+          .eq("classification_status", "CLASSIFIED")
+          .not("folder", "eq", "SENT")
           .order("created_at", { ascending: true })
           .range(from, to),
         supabase.from("luna_settings").select("*").eq("id", 1).limit(1),
@@ -202,7 +204,7 @@ export default function CleanupApprovals() {
     const statusMap = {
       APPROVE: "TRASHED",
       REJECT: "REJECTED",
-      KEEP: "KEPT",
+      KEEP: "REJECTED",
     };
     const nextStatus = statusMap[action];
     const targetAccount = activeAccountKey;
@@ -538,7 +540,7 @@ export default function CleanupApprovals() {
                               {row.subcategory || "COMMERCIAL"}
                             </span>
                             <span className="luna-badge luna-badge-muted">
-                              {row.deletion_status || "NONE"}
+                              {row.keep_permanent ? "KEPT" : row.deletion_status || "NONE"}
                             </span>
                           </div>
                           <h3 className="text-highlight mt-2 break-words text-sm font-bold">

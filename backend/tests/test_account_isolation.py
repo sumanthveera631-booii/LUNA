@@ -12,8 +12,9 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app import main as app_main  # noqa: E402
+from app import scheduler as app_scheduler  # noqa: E402
 from app.connectors import gmail_client, profile_manager, telegram_client  # noqa: E402
-from app.db import supabase_client  # noqa: E402
+from app.db import schema_guard, supabase_client  # noqa: E402
 
 
 class FakeResponse:
@@ -31,6 +32,10 @@ class FakeNotFilter:
             self._query._filters.append(lambda row: row.get(col) is not None)
         else:
             self._query._filters.append(lambda row: row.get(col) != val)
+        return self._query
+
+    def eq(self, col: str, val):
+        self._query._filters.append(lambda row: row.get(col) != val)
         return self._query
 
 
@@ -66,9 +71,14 @@ class FakeQuery:
         self._payload = deepcopy(payload)
         return self
 
-    def upsert(self, payload):
+    def upsert(self, payload, on_conflict=None):
         self._op = "upsert"
         self._payload = deepcopy(payload)
+        self._on_conflict = (
+            [c.strip() for c in on_conflict.split(",") if c.strip()]
+            if on_conflict
+            else None
+        )
         return self
 
     def delete(self):
@@ -123,15 +133,31 @@ class FakeQuery:
             return FakeResponse(data=updated)
 
         if self._op == "upsert":
-            record = deepcopy(self._payload)
-            key_val = record.get("id")
-            existing = next((r for r in rows if r.get("id") == key_val), None) if key_val is not None else None
-            if existing is not None:
-                existing.update(record)
-                return FakeResponse(data=[deepcopy(existing)])
-            record.setdefault("id", self._db.next_id(self._table))
-            rows.append(record)
-            return FakeResponse(data=[deepcopy(record)])
+            items = self._payload if isinstance(self._payload, list) else [self._payload]
+            upserted = []
+            conflict_cols = getattr(self, "_on_conflict", None) or ["id"]
+            for item in items:
+                record = deepcopy(item)
+                existing = next(
+                    (
+                        r
+                        for r in rows
+                        if all(
+                            record.get(col) is not None and r.get(col) == record.get(col)
+                            for col in conflict_cols
+                        )
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    existing.update(record)
+                    upserted.append(deepcopy(existing))
+                else:
+                    record.setdefault("id", self._db.next_id(self._table))
+                    record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+                    rows.append(record)
+                    upserted.append(deepcopy(record))
+            return FakeResponse(data=upserted)
 
         if self._op == "delete":
             kept = []
@@ -200,8 +226,15 @@ class FakeGmailService:
         service = self
 
         class MessagesResource:
-            def list(self, userId="me", q="", maxResults=10, pageToken=None):
-                service.list_calls.append({"q": q, "maxResults": maxResults, "pageToken": pageToken})
+            def list(self, userId="me", q="", maxResults=10, pageToken=None, includeSpamTrash=False):
+                service.list_calls.append(
+                    {
+                        "q": q,
+                        "maxResults": maxResults,
+                        "pageToken": pageToken,
+                        "includeSpamTrash": includeSpamTrash,
+                    }
+                )
                 payload = service.pages_by_token.get(pageToken, {"messages": []})
                 return SimpleNamespace(execute=lambda: deepcopy(payload))
 
@@ -211,6 +244,10 @@ class FakeGmailService:
 
             def modify(self, userId="me", id="", body=None):
                 service.modified_ids.append((id, body))
+                return SimpleNamespace(execute=lambda: {"id": id})
+
+            def trash(self, userId="me", id=""):
+                service.modified_ids.append((id, {"trash": True}))
                 return SimpleNamespace(execute=lambda: {"id": id})
 
         return MessagesResource()
@@ -228,6 +265,10 @@ class FakeTelegramClient:
 
     async def get_dialogs(self, limit=15):
         return list(self.dialogs[:limit])
+
+    async def iter_dialogs(self):
+        for dialog in self.dialogs:
+            yield dialog
 
     async def get_messages(self, entity, limit=5):
         return [SimpleNamespace(message="Check this update")]
@@ -255,11 +296,12 @@ def _sample_decision(category="NEWSLETTERS", subcategory="Tech"):
     }
 
 
-def _make_gmail_raw(msg_id: str, subject: str):
+def _make_gmail_raw(msg_id: str, subject: str, label_ids=None):
     return {
         "id": msg_id,
+        "historyId": "9001",
         "snippet": f"Snippet for {subject}",
-        "labelIds": ["INBOX", "UNREAD"],
+        "labelIds": label_ids if label_ids is not None else ["INBOX", "UNREAD"],
         "internalDate": "1760000000000",
         "payload": {
             "headers": [
@@ -330,6 +372,7 @@ def isolated_env(monkeypatch):
                     "id": "alpha-job",
                     "platform": "gmail",
                     "account_key": "alpha@gmail.com",
+                    "folder": "ALL",
                     "next_page_token": "alpha-page-2",
                     "status": "PAUSED",
                     "total_processed": 10,
@@ -341,17 +384,27 @@ def isolated_env(monkeypatch):
                 },
             ],
             "messages": [],
+            "telegram_dialogs": [],
             "reminders": [],
             "audit_logs": [],
             "approval_queue": [],
         }
     )
 
-    for mod in (supabase_client, profile_manager, gmail_client, telegram_client, app_main):
+    schema_guard.reset_schema_guard_for_tests()
+    for mod in (
+        supabase_client,
+        schema_guard,
+        profile_manager,
+        gmail_client,
+        telegram_client,
+        app_scheduler,
+        app_main,
+    ):
         monkeypatch.setattr(mod, "supabase", fake_db)
 
     monkeypatch.setattr(app_main, "LUNA_API_SECRET", "")
-    monkeypatch.setattr(app_main, "start_scheduler", lambda: None)
+    monkeypatch.setattr(app_main, "start_scheduler", lambda paused_jobs=None: None)
     monkeypatch.setattr(app_main, "stop_scheduler", lambda: None)
     return fake_db
 
@@ -579,3 +632,289 @@ def test_telegram_isolation_bulk_leave_and_batched_dedup(isolated_env, monkeypat
     tg_in_queries = [q for q in isolated_env.in_queries if q["table"] == "messages"]
     assert len(tg_in_queries) == 1
     assert tg_in_queries[0]["values"] == ["tg_500_10", "tg_600_20"]
+
+
+def test_missing_schema_reports_once_pauses_jobs_and_returns_503(
+    isolated_env, monkeypatch, caplog
+):
+    paused_records = []
+
+    class SchemaAwareFakeSupabase(FakeSupabase):
+        def table(self, name: str):
+            outer = self
+
+            class ProbeQuery(FakeQuery):
+                def execute(self):
+                    if self._table == "telegram_dialogs":
+                        raise RuntimeError("PGRST205: Could not find the table 'public.telegram_dialogs'")
+                    if self._table == "scan_jobs" and "account_key" in str(self._select_cols or ""):
+                        raise RuntimeError("42703: column scan_jobs.account_key does not exist")
+                    if self._table == "messages" and "classification_status" in str(self._select_cols or ""):
+                        raise RuntimeError("42703: column messages.classification_status does not exist")
+                    return super().execute()
+
+                def select(self, cols="*", count=None, head=False):
+                    self._select_cols = cols
+                    return super().select(cols, count=count, head=head)
+
+            q = ProbeQuery(outer, name)
+            q._select_cols = None
+            return q
+
+    broken_db = SchemaAwareFakeSupabase(isolated_env.tables)
+    schema_guard.reset_schema_guard_for_tests()
+    for mod in (supabase_client, schema_guard, app_main):
+        monkeypatch.setattr(mod, "supabase", broken_db)
+
+    monkeypatch.setattr(
+        app_main,
+        "start_scheduler",
+        lambda paused_jobs=None: paused_records.append(list(paused_jobs or [])),
+    )
+
+    caplog.clear()
+    with TestClient(app_main.app) as client:
+        # Calling verify_database_schema again without force_log should NOT emit duplicate error logs
+        schema_guard.verify_database_schema(broken_db)
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["schema_ready"] is False
+        assert "telegram_dialogs" in health.json()["missing_schema"]
+        assert "scan_jobs.account_key" in health.json()["missing_schema"]
+        assert "messages.classification_status" in health.json()["missing_schema"]
+
+        for path in (
+            "/api/telegram/entities",
+            "/api/stats?platform=gmail",
+            "/api/scan/status",
+        ):
+            res = client.get(path)
+            assert res.status_code == 503
+            body = res.json()
+            assert body["error"] == "schema_incomplete"
+            assert "002_luna_schema_sync.sql" in body["detail"]
+
+        hist = client.post("/api/scan/gmail/historical")
+        assert hist.status_code == 503
+
+    assert paused_records and "poll_telegram_safe" in paused_records[0]
+    assert "poll_new_emails" in paused_records[0]
+    error_logs = [r for r in caplog.records if "startup schema check" in r.message]
+    assert len(error_logs) == 1
+
+
+def test_part_b_gmail_metadata_first_folders_and_cleanup_safety(isolated_env, monkeypatch):
+    # Ensure Sent, Spam, Trash, Inbox metadata are synced first, then classified in batches,
+    # and _run_commercial_cleanup_sync NEVER auto-trashes unapproved, Sent, or unclassified rows.
+    raw_msgs = {
+        "g-sent": _make_gmail_raw("g-sent", "My Sent Deal", label_ids=["SENT"]),
+        "g-spam": _make_gmail_raw("g-spam", "Spam Promo", label_ids=["SPAM"]),
+        "g-comm-unapproved": _make_gmail_raw("g-comm-unapproved", "Sale Promo", label_ids=["INBOX"]),
+    }
+    beta_service = FakeGmailService(
+        pages_by_token={
+            None: {
+                "messages": [
+                    {"id": "g-sent"},
+                    {"id": "g-spam"},
+                    {"id": "g-comm-unapproved"},
+                ]
+            }
+        },
+        messages_by_id=raw_msgs,
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "get_gmail_service",
+        lambda account_key=None: (beta_service, "beta@gmail.com"),
+    )
+    monkeypatch.setattr(
+        gmail_client,
+        "classify_message",
+        lambda msg: {
+            **_sample_decision("COMMERCIAL", "Promotional Offers"),
+            "confidence": 0.96,
+            "deletion_eligible": True,
+        },
+    )
+
+    with TestClient(app_main.app) as client:
+        sync_res = client.post(
+            "/api/scan/gmail/historical?batch_size=10&account_key=beta@gmail.com&folder=ALL"
+        )
+        assert sync_res.status_code == 200
+        assert beta_service.list_calls[0]["includeSpamTrash"] is True
+
+        # Metadata rows exist as PENDING; none should be classified yet.
+        pending_rows = [
+            m
+            for m in isolated_env.tables["messages"]
+            if m["account_key"] == "beta@gmail.com"
+        ]
+        assert len(pending_rows) == 3
+        assert all(r["classification_status"] == "PENDING" for r in pending_rows)
+        assert {r["folder"] for r in pending_rows} == {"SENT", "SPAM", "INBOX"}
+
+        # Classify pending batch
+        cls_res = client.post("/api/classify/gmail?batch_size=10&account_key=beta@gmail.com")
+        assert cls_res.status_code == 200
+        assert cls_res.json()["classified"] == 3
+
+        sent_row = next(r for r in isolated_env.tables["messages"] if r["external_id"] == "g-sent")
+        inbox_comm = next(
+            r for r in isolated_env.tables["messages"] if r["external_id"] == "g-comm-unapproved"
+        )
+        assert sent_row["deletion_eligible"] is False
+        assert inbox_comm["deletion_eligible"] is True
+        assert inbox_comm["deletion_status"] == "PENDING_REVIEW"
+
+    # Seed old approved commercial, old unapproved commercial, old SENT commercial, and old PENDING commercial
+    old_ts = "2020-01-01T00:00:00+00:00"
+    isolated_env.tables["luna_settings"][0]["auto_cleanup_enabled"] = True
+    isolated_env.tables["messages"] = [
+        {
+            "id": "m-approved",
+            "platform": "gmail",
+            "account_key": "beta@gmail.com",
+            "external_id": "ext-approved",
+            "category": "COMMERCIAL",
+            "folder": "INBOX",
+            "classification_status": "CLASSIFIED",
+            "deletion_eligible": True,
+            "keep_permanent": False,
+            "deletion_status": "APPROVED",
+            "reminder_stage": 0,
+            "created_at": old_ts,
+        },
+        {
+            "id": "m-pending-review",
+            "platform": "gmail",
+            "account_key": "beta@gmail.com",
+            "external_id": "ext-pending-review",
+            "category": "COMMERCIAL",
+            "folder": "INBOX",
+            "classification_status": "CLASSIFIED",
+            "deletion_eligible": True,
+            "keep_permanent": False,
+            "deletion_status": "PENDING_REVIEW",
+            "reminder_stage": 0,
+            "created_at": old_ts,
+        },
+        {
+            "id": "m-sent-approved",
+            "platform": "gmail",
+            "account_key": "beta@gmail.com",
+            "external_id": "ext-sent-approved",
+            "category": "COMMERCIAL",
+            "folder": "SENT",
+            "classification_status": "CLASSIFIED",
+            "deletion_eligible": False,
+            "keep_permanent": False,
+            "deletion_status": "APPROVED",
+            "reminder_stage": 0,
+            "created_at": old_ts,
+        },
+        {
+            "id": "m-unclassified",
+            "platform": "gmail",
+            "account_key": "beta@gmail.com",
+            "external_id": "ext-unclassified",
+            "category": "COMMERCIAL",
+            "folder": "INBOX",
+            "classification_status": "PENDING",
+            "deletion_eligible": False,
+            "keep_permanent": False,
+            "deletion_status": "APPROVED",
+            "reminder_stage": 0,
+            "created_at": old_ts,
+        },
+    ]
+    trashed_ids = []
+    monkeypatch.setattr(
+        app_scheduler,
+        "trash_gmail_message",
+        lambda ext_id, account_key=None: trashed_ids.append((ext_id, account_key)),
+    )
+    cleanup_summary = app_scheduler._run_commercial_cleanup_sync()
+    assert cleanup_summary["trashed"] == 1
+    assert trashed_ids == [("ext-approved", "beta@gmail.com")]
+
+
+def test_part_b_telegram_uncapped_dialogs_overrides_and_person_guard(isolated_env, monkeypatch):
+    person_dialog = SimpleNamespace(
+        id=701,
+        name="Alice",
+        unread_count=2,
+        archived=True,
+        message=SimpleNamespace(id=1, message="crypto profit guarantee maybe"),
+        entity=SimpleNamespace(bot=False, megagroup=False, username="alice_dev"),
+        is_channel=False,
+        is_group=False,
+        date=datetime(2026, 10, 21, tzinfo=timezone.utc),
+    )
+    group_dialog = SimpleNamespace(
+        id=702,
+        name="Signal VIP Room",
+        unread_count=10,
+        archived=False,
+        message=SimpleNamespace(id=2, message="usdt pump signals"),
+        entity=SimpleNamespace(bot=False, megagroup=True, username="signal_vip"),
+        is_channel=False,
+        is_group=True,
+        date=datetime(2026, 10, 22, tzinfo=timezone.utc),
+    )
+
+    clients_by_key = {
+        "1002": FakeTelegramClient("1002", dialogs=[person_dialog, group_dialog]),
+    }
+
+    async def fake_get_tg_client(account_key=None):
+        key = account_key or "1002"
+        return clients_by_key[key], key
+
+    monkeypatch.setattr(telegram_client, "get_telegram_client", fake_get_tg_client)
+
+    with TestClient(app_main.app) as client:
+        res = client.get("/api/telegram/entities?account_key=1002")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total"] == 2
+        assert body["archived_count"] == 1
+        person_ent = next(e for e in body["entities"] if e["id"] == 701)
+        group_ent = next(e for e in body["entities"] if e["id"] == 702)
+        assert person_ent["display_type"] == "Person"
+        assert person_ent["suggestion"] != "Leave"
+        assert group_ent["suggestion"] == "Leave"
+
+        # Setting Leave on a Person must return 400
+        bad_override = client.post(
+            "/api/telegram/dialogs/701/suggestion",
+            json={"account_key": "1002", "suggestion": "Leave"},
+        )
+        assert bad_override.status_code == 400
+
+        # Overriding Group 702 -> Keep must persist across resync!
+        ok_override = client.post(
+            "/api/telegram/dialogs/702/suggestion",
+            json={"account_key": "1002", "suggestion": "Keep", "reason": "Trusted group"},
+        )
+        assert ok_override.status_code == 200
+        assert ok_override.json()["user_override"] is True
+        assert ok_override.json()["suggestion"] == "Keep"
+
+        resync = client.get("/api/telegram/entities?account_key=1002&refresh=true")
+        assert resync.status_code == 200
+        group_after = next(e for e in resync.json()["entities"] if e["id"] == 702)
+        assert group_after["suggestion"] == "Keep"
+        assert group_after["user_override"] is True
+
+        # Bulk leave must refuse Person 701 safely
+        leave_person = client.post(
+            "/api/telegram/bulk-leave",
+            json={"dialog_ids": [701], "account_key": "1002"},
+        )
+        assert leave_person.status_code == 200
+        assert leave_person.json()["succeeded"] == []
+        assert len(leave_person.json()["failed"]) == 1
+        assert clients_by_key["1002"].deleted_dialog_ids == []

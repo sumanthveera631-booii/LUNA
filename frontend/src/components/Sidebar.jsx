@@ -1,58 +1,22 @@
 import { useRef } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  Bot,
   CheckCircle2,
-  CreditCard,
-  Film,
-  Inbox,
   LayoutDashboard,
-  Lightbulb,
   Mail,
-  Newspaper,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
-  ScrollText,
   Search,
-  Send,
   Settings as SettingsIcon,
-  ShieldAlert,
-  ShoppingBag,
-  Sparkles,
-  Tag,
   Trash2,
-  TrendingUp,
-  UserCheck,
-  Users,
   X,
 } from "lucide-react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useLunaData } from "../context/LunaDataContext.jsx";
 import { useProfiles } from "../context/ProfileContext.jsx";
-import { CATEGORIES, SMART_GROUPS } from "../lib/categories.js";
 import { PlatformToggle } from "./PlatformToggle.jsx";
-import { ProfileSwitcher } from "./ProfileSwitcher.jsx";
 import { useOverlayEffects } from "./ui/OverlayModal.jsx";
-
-const CATEGORY_ICONS = {
-  IMPORTANT: Sparkles,
-  PERSONAL: UserCheck,
-  TRANSACTIONS: CreditCard,
-  NEWSLETTERS: Newspaper,
-  COMMERCIAL: Tag,
-  LOW_PRIORITY: Inbox,
-  SPAM_SUSPICIOUS: ShieldAlert,
-};
-
-const SMART_GROUP_ICONS = {
-  MOVIES_MEDIA: Film,
-  BOTS: Bot,
-  SHOPPING_DEALS: ShoppingBag,
-  FACTS_LEARNING: Lightbulb,
-  TRADING_SPAM: TrendingUp,
-  AUTO_ADDED_UNNECESSARY: ShieldAlert,
-  PERSONAL_OTHER: Users,
-};
 
 function formatCount(value, isLoading) {
   if (isLoading && value == null) return "—";
@@ -77,9 +41,6 @@ function SidebarNavContent({
   const statsLoading = currentScope.statsLoading;
   const tgEntities = currentScope.telegramEntities;
   const tgLoading = currentScope.telegramLoading;
-  const searchParams = new URLSearchParams(location.search);
-  const currentCategory = searchParams.get("category") || "";
-  const currentGroup = searchParams.get("group") || "";
 
   const isGmail = activePlatform === "gmail";
   const allMailCount = activeAccountKey
@@ -88,14 +49,12 @@ function SidebarNavContent({
   const cleanupCount = activeAccountKey
     ? formatCount(stats?.pending_deletions, statsLoading)
     : "—";
-  const controlCount = activeAccountKey
+  const chatsCount = activeAccountKey
     ? tgEntities
-      ? tgEntities.hasMoreCap
-        ? "300+"
-        : String(tgEntities.total ?? 0)
+      ? String(tgEntities.total ?? 0)
       : tgLoading
         ? "—"
-        : "—"
+        : formatCount(stats?.telegram_stats?.total, statsLoading)
     : "—";
   const approvalCount = activeAccountKey
     ? formatCount(currentScope.telegramApprovalCount, statsLoading)
@@ -187,14 +146,13 @@ function SidebarNavContent({
           )}
         </div>
 
-        {/* Platform Switch, Active Profile & Command Palette Trigger */}
+        {/* Platform Switch & Command Palette Trigger */}
         {!collapsed ? (
           <div className="space-y-2">
             <PlatformToggle
               layoutId={`platform-pill-${layoutPrefix}`}
               onSwitched={onNavigate}
             />
-            <ProfileSwitcher />
             <button
               type="button"
               onClick={() => {
@@ -213,7 +171,6 @@ function SidebarNavContent({
           </div>
         ) : (
           <div className="flex flex-col items-center gap-2">
-            <ProfileSwitcher compact />
             <button
               type="button"
               onClick={onOpenPalette}
@@ -230,7 +187,7 @@ function SidebarNavContent({
           </div>
         )}
 
-        {/* Platform-Scoped Menu Swap (180ms AnimatePresence mode="wait") */}
+        {/* Platform-Scoped Menu Swap */}
         <AnimatePresence mode="wait" initial={false}>
           <motion.nav
             key={activePlatform}
@@ -239,138 +196,65 @@ function SidebarNavContent({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.18 }}
-            className="space-y-4 pt-1"
+            className="space-y-1.5 pt-1"
           >
             {isGmail ? (
               <>
-                <div className="space-y-1">
-                  {renderItem({
-                    to: "/",
-                    label: "Overview",
-                    icon: LayoutDashboard,
-                    active: location.pathname === "/",
-                  })}
-                  {renderItem({
-                    to: "/inbox",
-                    label: "All Mail",
-                    icon: Mail,
-                    count: allMailCount,
-                    active: location.pathname === "/inbox" && !currentCategory,
-                  })}
-                </div>
-
-                <div className="space-y-1">
-                  {!collapsed && (
-                    <div
-                      className="px-2.5 pb-1 text-[11px] font-semibold"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      Categories
-                    </div>
-                  )}
-                  {CATEGORIES.map((cat) =>
-                    renderItem({
-                      to: `/inbox?category=${cat.key}`,
-                      label: cat.label,
-                      icon: CATEGORY_ICONS[cat.key] || Tag,
-                      count: activeAccountKey
-                        ? formatCount(stats?.category_counts?.[cat.key], statsLoading)
-                        : "—",
-                      active:
-                        location.pathname === "/inbox" &&
-                        currentCategory === cat.key,
-                    })
-                  )}
-                </div>
-
-                <div className="space-y-1 pt-1">
-                  {renderItem({
-                    to: "/cleanup",
-                    label: "90-Day Cleanup",
-                    icon: Trash2,
-                    count: cleanupCount,
-                    active: location.pathname === "/cleanup",
-                  })}
-                  {renderItem({
-                    to: "/audit",
-                    label: "Audit Log",
-                    icon: ScrollText,
-                    active: location.pathname === "/audit",
-                  })}
-                  {renderItem({
-                    to: "/settings",
-                    label: "Settings",
-                    icon: SettingsIcon,
-                    active: location.pathname === "/settings",
-                  })}
-                </div>
+                {renderItem({
+                  to: "/",
+                  label: "Overview",
+                  icon: LayoutDashboard,
+                  active: location.pathname === "/",
+                })}
+                {renderItem({
+                  to: "/inbox",
+                  label: "All mail",
+                  icon: Mail,
+                  count: allMailCount,
+                  active: location.pathname === "/inbox",
+                })}
+                {renderItem({
+                  to: "/cleanup",
+                  label: "Cleanup",
+                  icon: Trash2,
+                  count: cleanupCount,
+                  active: location.pathname === "/cleanup",
+                })}
+                {renderItem({
+                  to: "/settings",
+                  label: "Settings",
+                  icon: SettingsIcon,
+                  active: location.pathname === "/settings",
+                })}
               </>
             ) : (
               <>
-                <div className="space-y-1">
-                  {renderItem({
-                    to: "/",
-                    label: "Overview",
-                    icon: LayoutDashboard,
-                    active: location.pathname === "/",
-                  })}
-                  {renderItem({
-                    to: "/telegram",
-                    label: "Control Center",
-                    icon: Send,
-                    count: controlCount,
-                    active: location.pathname === "/telegram" && !currentGroup,
-                  })}
-                </div>
-
-                <div className="space-y-1">
-                  {!collapsed && (
-                    <div
-                      className="px-2.5 pb-1 text-[11px] font-semibold"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      Smart Groups
-                    </div>
-                  )}
-                  {SMART_GROUPS.map((grp) =>
-                    renderItem({
-                      to: `/telegram?group=${grp.key}`,
-                      label: grp.label,
-                      icon: SMART_GROUP_ICONS[grp.key] || Users,
-                      count: activeAccountKey
-                        ? formatCount(
-                            tgEntities?.smart_counts?.[grp.key],
-                            tgLoading
-                          )
-                        : "—",
-                      active:
-                        location.pathname === "/telegram" &&
-                        currentGroup === grp.key,
-                    })
-                  )}
-                </div>
-
-                <div className="space-y-1 pt-1">
-                  {renderItem({
-                    to: "/cleanup",
-                    label: "Approval Queue",
-                    icon: CheckCircle2,
-                    count: approvalCount,
-                    active: location.pathname === "/cleanup",
-                  })}
-                  {renderItem({
-                    to: "/audit",
-                    label: "Audit Log",
-                    icon: ScrollText,
-                    active: location.pathname === "/audit",
-                  })}
-                  {renderItem({
-                    to: "/settings",
-                    label: "Settings",
-                    icon: SettingsIcon,
-                    active: location.pathname === "/settings",
-                  })}
-                </div>
+                {renderItem({
+                  to: "/",
+                  label: "Overview",
+                  icon: LayoutDashboard,
+                  active: location.pathname === "/",
+                })}
+                {renderItem({
+                  to: "/telegram",
+                  label: "Chats",
+                  icon: MessageSquare,
+                  count: chatsCount,
+                  active: location.pathname === "/telegram",
+                })}
+                {renderItem({
+                  to: "/cleanup",
+                  label: "Cleanup",
+                  icon: CheckCircle2,
+                  count: approvalCount,
+                  active: location.pathname === "/cleanup",
+                })}
+                {renderItem({
+                  to: "/settings",
+                  label: "Settings",
+                  icon: SettingsIcon,
+                  active: location.pathname === "/settings",
+                })}
               </>
             )}
           </motion.nav>
