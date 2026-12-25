@@ -271,9 +271,20 @@ def delete_profile(platform: str, account_key: str) -> dict:
         ref_path = Path(token_ref)
         if not ref_path.is_absolute():
             ref_path = BACKEND_DIR / ref_path
-        ref_path.unlink(missing_ok=True)
-        if platform == "telegram":
-            Path(f"{ref_path}-journal").unlink(missing_ok=True)
+        for candidate in (
+            [
+                ref_path,
+                Path(f"{ref_path}-journal"),
+                Path(f"{ref_path}-wal"),
+                Path(f"{ref_path}-shm"),
+            ]
+            if platform == "telegram"
+            else [ref_path]
+        ):
+            try:
+                candidate.unlink(missing_ok=True)
+            except PermissionError:
+                pass
 
     db.table("luna_profiles").delete().eq("id", row["id"]).execute()
 

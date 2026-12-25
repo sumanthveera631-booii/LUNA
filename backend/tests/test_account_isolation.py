@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import sys
 
 from fastapi.testclient import TestClient
+# pyrefly: ignore[missing-import]
 import pytest
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -1266,3 +1267,336 @@ def test_telegram_web_auth_errors_duplicate_prevention_and_logout_delete(
             assert del_res.status_code == 200
             assert scenario["logged_out_calls"] == 1
             assert not existing_session.exists()
+
+
+def test_telegram_delivery_types_resend_next_type_and_unoccupied_account(
+    isolated_env, monkeypatch
+):
+    from pathlib import Path
+    import tempfile
+    from telethon import errors as tg_errors
+    from telethon.tl import types as tl_types
+
+    telegram_client._AUTH_FLOWS.clear()
+    telegram_client._COMPLETED_QR_RESULTS.clear()
+    telegram_client._AUTH_IP_HITS.clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        monkeypatch.setattr(profile_manager, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(profile_manager, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(telegram_client, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_ID", "123456")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_HASH", "fakehash")
+
+        # Seed an orphaned _pending_auth_ file to verify startup cleanup_stale_pending_sessions
+        tg_dir = tmp_root / "profiles" / "telegram"
+        tg_dir.mkdir(parents=True, exist_ok=True)
+        orphan = tg_dir / "_pending_auth_crashed_reload.session"
+        orphan.write_text("stale", encoding="utf-8")
+
+        sent_cases = [
+            (
+                tl_types.auth.SentCodeTypeApp(length=5),
+                tl_types.auth.CodeTypeSms(),
+                "app",
+                "sms",
+                "SMS",
+            ),
+            (
+                tl_types.auth.SentCodeTypeSms(length=5),
+                tl_types.auth.CodeTypeCall(),
+                "sms",
+                "call",
+                "call",
+            ),
+            (
+                tl_types.auth.SentCodeTypeCall(length=5),
+                None,
+                "call",
+                None,
+                "another code",
+            ),
+            (
+                tl_types.auth.SentCodeTypeMissedCall(prefix="+1800", length=4),
+                tl_types.auth.CodeTypeSms(),
+                "missed_call",
+                "sms",
+                "SMS",
+            ),
+            (
+                tl_types.auth.SentCodeTypeFlashCall(pattern="*"),
+                None,
+                "flash_call",
+                None,
+                "another code",
+            ),
+            (
+                tl_types.auth.SentCodeTypeEmailCode(
+                    email_pattern="a***@gmail.com", length=6
+                ),
+                None,
+                "email",
+                None,
+                "another code",
+            ),
+        ]
+
+        blocked_cases = [
+            (
+                tl_types.auth.SentCodeTypeSetUpEmailRequired(),
+                "email_setup_required",
+            ),
+            (
+                tl_types.auth.SentCodeTypeFragmentSms(url="https://fragment.com", length=5),
+                "unsupported_delivery",
+            ),
+            (
+                tl_types.auth.SentCodeTypeFirebaseSms(length=6),
+                "unsupported_delivery",
+            ),
+        ]
+
+        state = {"next_sent": None, "unoccupied": False, "resend_calls": 0, "closed_sqlite": 0}
+
+        class FakeSession:
+            def close(self):
+                state["closed_sqlite"] += 1
+
+        class FakeDeliveryClient:
+            def __init__(self, session_base: Path):
+                self.session_base = Path(session_base)
+                self.session_file = Path(f"{self.session_base}.session")
+                self.session = FakeSession()
+
+            def is_connected(self):
+                return True
+
+            async def connect(self):
+                self.session_file.parent.mkdir(parents=True, exist_ok=True)
+                self.session_file.write_text("temp", encoding="utf-8")
+
+            async def disconnect(self):
+                pass
+
+            async def send_code_request(self, phone: str):
+                if state["unoccupied"]:
+                    raise tg_errors.PhoneNumberUnoccupiedError(request=None)
+                s_type, n_type = state["next_sent"]
+                return SimpleNamespace(
+                    phone_code_hash="hash-deliv-1", type=s_type, next_type=n_type
+                )
+
+            async def __call__(self, req):
+                if type(req).__name__ == "ResendCodeRequest":
+                    state["resend_calls"] += 1
+                    return SimpleNamespace(
+                        phone_code_hash="hash-deliv-2",
+                        type=tl_types.auth.SentCodeTypeSms(length=5),
+                        next_type=tl_types.auth.CodeTypeCall(),
+                    )
+                return None
+
+        monkeypatch.setattr(
+            telegram_client,
+            "_create_auth_client",
+            lambda base, api_id, api_hash: FakeDeliveryClient(base),
+        )
+
+        with TestClient(app_main.app) as client:
+            # Startup cleaned orphaned _pending_auth_ file
+            assert not orphan.exists()
+
+            for s_type, n_type, exp_deliv, exp_next, resend_word in sent_cases:
+                telegram_client._AUTH_IP_HITS.clear()
+                state["next_sent"] = (s_type, n_type)
+                res = client.post(
+                    "/api/telegram/auth/start", json={"phone": "+14155550111"}
+                )
+                assert res.status_code == 200
+                body = res.json()
+                assert body["delivery_type"] == exp_deliv
+                assert body["next_type"] == exp_next
+                assert resend_word in body["resend_message"]
+                client.post(
+                    "/api/telegram/auth/cancel", json={"flow_id": body["flow_id"]}
+                )
+
+            # Resend advances via ResendCodeRequest -> updates delivery_type to sms
+            telegram_client._AUTH_IP_HITS.clear()
+            state["next_sent"] = (
+                tl_types.auth.SentCodeTypeApp(length=5),
+                tl_types.auth.CodeTypeSms(),
+            )
+            r_start = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155550112"}
+            ).json()
+            fid = r_start["flow_id"]
+            telegram_client._AUTH_FLOWS[fid]["last_sent_at"] -= 35
+            r_resend = client.post(
+                "/api/telegram/auth/resend", json={"flow_id": fid}
+            )
+            assert r_resend.status_code == 200
+            assert state["resend_calls"] == 1
+            assert r_resend.json()["delivery_type"] == "sms"
+            assert r_resend.json()["next_type"] == "call"
+            client.post("/api/telegram/auth/cancel", json={"flow_id": fid})
+            assert state["closed_sqlite"] >= 1
+
+            # Blocked/unsupported types return clear 400 and clean temp files
+            for bad_type, err_code in blocked_cases:
+                telegram_client._AUTH_IP_HITS.clear()
+                state["next_sent"] = (bad_type, None)
+                bad = client.post(
+                    "/api/telegram/auth/start", json={"phone": "+14155550113"}
+                )
+                assert bad.status_code == 400
+                assert bad.json()["error"] == err_code
+                assert "QR" in bad.json()["detail"]
+
+            # Non-existent Telegram number returns account_not_found
+            state["unoccupied"] = True
+            unocc = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155550114"}
+            )
+            assert unocc.status_code == 400
+            assert unocc.json()["error"] == "account_not_found"
+            assert "cannot create" in unocc.json()["detail"]
+
+
+def test_telegram_qr_login_expiry_refresh_2fa_and_success(
+    isolated_env, monkeypatch
+):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    import tempfile
+    from telethon import errors as tg_errors
+
+    telegram_client._AUTH_FLOWS.clear()
+    telegram_client._COMPLETED_QR_RESULTS.clear()
+    telegram_client._AUTH_IP_HITS.clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        monkeypatch.setattr(profile_manager, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(profile_manager, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(telegram_client, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_ID", "123456")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_HASH", "fakehash")
+        monkeypatch.setattr(
+            telegram_client,
+            "_render_qr_svg_data_uri",
+            lambda url: f"data:image/svg+xml;base64,FAKE_{len(url)}",
+        )
+
+        qr_state = {"mode": "expire_then_ok", "recreates": 0}
+
+        class FakeQRLogin:
+            def __init__(self, client):
+                self._client = client
+                self.url = "tg://login?token=initial"
+                self.expires = datetime.now(timezone.utc) + timedelta(seconds=30)
+
+            async def recreate(self):
+                qr_state["recreates"] += 1
+                self.url = f"tg://login?token=refresh-{qr_state['recreates']}"
+                self.expires = datetime.now(timezone.utc) + timedelta(seconds=30)
+
+            async def wait(self, timeout=None):
+                await asyncio.sleep(0.02)
+                if qr_state["mode"] == "expire_then_ok" and qr_state["recreates"] == 0:
+                    raise asyncio.TimeoutError()
+                if qr_state["mode"] == "2fa":
+                    raise tg_errors.SessionPasswordNeededError(request=None)
+                return SimpleNamespace(id=3003)
+
+        class FakeQRClient:
+            def __init__(self, session_base: Path):
+                self.session_base = Path(session_base)
+                self.session_file = Path(f"{self.session_base}.session")
+
+            def is_connected(self):
+                return True
+
+            async def connect(self):
+                self.session_file.parent.mkdir(parents=True, exist_ok=True)
+                self.session_file.write_text("qr-temp-session", encoding="utf-8")
+
+            async def disconnect(self):
+                pass
+
+            async def qr_login(self):
+                return FakeQRLogin(self)
+
+            async def sign_in(self, password=None):
+                if password != "qr-2fa-pass":
+                    raise tg_errors.PasswordHashInvalidError(request=None)
+                return SimpleNamespace(id=3003)
+
+            async def get_me(self):
+                return SimpleNamespace(
+                    id=3003, first_name="QR", last_name="User", username="qruser"
+                )
+
+        async def fake_start_live(account_key: str, trigger_sync: bool = True):
+            return {"account_key": account_key, "live_connected": True, "sync_started": trigger_sync}
+
+        monkeypatch.setattr(telegram_client, "start_live_telegram_sync", fake_start_live)
+        monkeypatch.setattr(
+            telegram_client,
+            "_create_auth_client",
+            lambda base, api_id, api_hash: FakeQRClient(base),
+        )
+
+        import time
+        with TestClient(app_main.app) as client:
+            # Local-only guard on QR start
+            proxied = client.post(
+                "/api/telegram/auth/qr/start",
+                headers={"X-Forwarded-For": "198.51.100.2"},
+            )
+            assert proxied.status_code == 403
+
+            # Case A: QR expires -> EXPIRED -> refresh -> scan succeeds -> CONNECTED
+            qr_state["mode"] = "expire_then_ok"
+            start_qr = client.post("/api/telegram/auth/qr/start")
+            assert start_qr.status_code == 200
+            fid = start_qr.json()["flow_id"]
+            assert start_qr.json()["qr_svg"].startswith("data:image/svg+xml;base64,")
+
+            time.sleep(0.08)
+            st1 = client.get(f"/api/telegram/auth/qr/status/{fid}")
+            assert st1.status_code == 200
+            assert st1.json()["status"] == "EXPIRED"
+
+            ref = client.post("/api/telegram/auth/qr/refresh", json={"flow_id": fid})
+            assert ref.status_code == 200
+            assert qr_state["recreates"] == 1
+
+            time.sleep(0.08)
+            st2 = client.get(f"/api/telegram/auth/qr/status/{fid}")
+            assert st2.status_code == 200
+            assert st2.json()["status"] == "CONNECTED"
+            assert st2.json()["account_key"] == "3003"
+            assert profile_manager.get_telegram_session_path("3003").exists()
+
+            # Case B: QR scan requires 2FA password -> verify-password finishes cleanly
+            qr_state["mode"] = "2fa"
+            start_2fa = client.post("/api/telegram/auth/qr/start")
+            assert start_2fa.status_code == 200
+            fid2 = start_2fa.json()["flow_id"]
+            time.sleep(0.08)
+            st_2fa = client.get(f"/api/telegram/auth/qr/status/{fid2}")
+            assert st_2fa.status_code == 200
+            assert st_2fa.json()["step"] == "password"
+
+            fin_2fa = client.post(
+                "/api/telegram/auth/verify-password",
+                json={"flow_id": fid2, "password": "qr-2fa-pass"},
+            )
+            assert fin_2fa.status_code == 200
+            assert fin_2fa.json()["status"] == "CONNECTED"
+            assert fin_2fa.json()["account_key"] == "3003"

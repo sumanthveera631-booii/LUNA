@@ -36,16 +36,6 @@ export const CATEGORIES = [
   },
 ];
 
-export const SMART_GROUPS = [
-  { key: "MOVIES_MEDIA", label: "Movies & Media" },
-  { key: "BOTS", label: "Bots" },
-  { key: "SHOPPING_DEALS", label: "Shopping Deals" },
-  { key: "FACTS_LEARNING", label: "Facts & Learning" },
-  { key: "TRADING_SPAM", label: "Trading / Spam" },
-  { key: "AUTO_ADDED_UNNECESSARY", label: "Auto-Added / Unnecessary" },
-  { key: "PERSONAL_OTHER", label: "Contacts / Other" },
-];
-
 export const GMAIL_GROUPS = [
   {
     key: "NEEDS_ATTENTION",
@@ -75,12 +65,6 @@ export const GMAIL_FOLDERS = [
 export const TELEGRAM_TYPES = ["Group", "Channel", "Bot", "Person"];
 export const TELEGRAM_SUGGESTIONS = ["Keep", "Review", "Leave"];
 
-export function getGmailGroupForCategory(categoryKey) {
-  return (
-    GMAIL_GROUPS.find((grp) => grp.categories.includes(categoryKey)) || null
-  );
-}
-
 export function getSuggestionBadgeClass(suggestion) {
   if (suggestion === "Keep") return "luna-badge-primary";
   if (suggestion === "Leave") return "luna-badge-secondary";
@@ -93,15 +77,6 @@ export function getCategoryMeta(categoryKey) {
       key: categoryKey || "UNKNOWN",
       label: categoryKey || "Unknown",
       badgeClass: "luna-badge-muted",
-    }
-  );
-}
-
-export function getSmartGroupMeta(groupKey) {
-  return (
-    SMART_GROUPS.find((item) => item.key === groupKey) || {
-      key: groupKey || "PERSONAL_OTHER",
-      label: groupKey || "Contacts / Other",
     }
   );
 }

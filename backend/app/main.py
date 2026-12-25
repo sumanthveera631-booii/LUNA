@@ -33,11 +33,15 @@ from app.connectors.telegram_client import (
     bulk_leave_telegram_dialogs,
     cancel_telegram_auth,
     check_auth_rate_limit,
+    cleanup_stale_pending_sessions,
     execute_approval_decision,
+    get_telegram_qr_status,
     list_telegram_entities,
+    refresh_telegram_qr_auth,
     remove_and_logout_telegram_profile,
     resend_telegram_auth_code,
     start_telegram_auth,
+    start_telegram_qr_auth,
     stop_all_live_telegram_clients,
     sync_telegram_dialogs,
     triage_telegram_dialogs,
@@ -65,7 +69,8 @@ from app.scheduler import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Verify database schema, pause blocked jobs, and manage APScheduler lifespan."""
+    """Verify database schema, clean orphaned temp auth sessions, and manage APScheduler."""
+    await asyncio.to_thread(cleanup_stale_pending_sessions)
     schema_state = verify_database_schema()
     start_scheduler(paused_jobs=schema_state.get("affected_jobs", []))
     try:
@@ -231,6 +236,10 @@ class TelegramAuthPasswordRequest(BaseModel):
     password: str
 
 
+class TelegramQrStartRequest(BaseModel):
+    reconnect_account_key: str | None = None
+
+
 @app.get("/health")
 def health_check():
     """Return service health, database connectivity, and schema readiness status."""
@@ -368,6 +377,45 @@ async def telegram_auth_cancel(
     _require_local_request(request)
     try:
         return await cancel_telegram_auth(payload.flow_id)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/qr/start")
+async def telegram_auth_qr_start(
+    request: Request,
+    payload: TelegramQrStartRequest | None = None,
+):
+    """Local-only: start a QR login flow and return an SVG QR code."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
+    try:
+        reconnect_key = payload.reconnect_account_key if payload else None
+        return await start_telegram_qr_auth(reconnect_account_key=reconnect_key)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.get("/api/telegram/auth/qr/status/{flow_id}")
+async def telegram_auth_qr_status(flow_id: str, request: Request):
+    """Local-only: poll active QR login status (QR_PENDING, EXPIRED, PASSWORD_REQUIRED, CONNECTED)."""
+    _require_local_request(request)
+    try:
+        return await get_telegram_qr_status(flow_id)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/qr/refresh")
+async def telegram_auth_qr_refresh(
+    payload: TelegramAuthFlowRequest, request: Request
+):
+    """Local-only: refresh an expired QR login token and SVG."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    try:
+        return await refresh_telegram_qr_auth(payload.flow_id)
     except Exception as exc:
         _raise_endpoint_error(exc)
 

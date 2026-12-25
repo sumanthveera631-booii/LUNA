@@ -11,7 +11,7 @@ import {
   Server,
   Trash2,
 } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { TelegramAuthModal } from "../components/TelegramAuthModal.jsx";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog.jsx";
 import { PageHeader } from "../components/ui/PageHeader.jsx";
@@ -23,6 +23,7 @@ import { supabase } from "../lib/supabase.js";
 import { AuditLogPanel } from "./AuditLog.jsx";
 
 export default function Settings() {
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = searchParams.get("tab") === "audit" ? "audit" : "accounts";
 
@@ -32,6 +33,7 @@ export default function Settings() {
     gmailProfiles,
     telegramProfiles,
     switching,
+    setActivePlatform,
     switchProfile,
     addGmailProfile,
     activateSavedTelegramProfile,
@@ -638,6 +640,10 @@ export default function Settings() {
           setTgReconnectTarget(null);
         }}
         onAuthenticated={handleTelegramAuthenticated}
+        onOpenChats={() => {
+          setActivePlatform("telegram");
+          navigate("/telegram");
+        }}
       />
     </div>
   );

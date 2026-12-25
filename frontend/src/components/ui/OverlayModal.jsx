@@ -9,6 +9,8 @@ export function useOverlayEffects({ open, onClose, containerRef, initialFocusRef
   const overlayId = useId();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const initialFocusRefLatest = useRef(initialFocusRef);
+  initialFocusRefLatest.current = initialFocusRef;
 
   useEffect(() => {
     if (!open) return undefined;
@@ -66,8 +68,9 @@ export function useOverlayEffects({ open, onClose, containerRef, initialFocusRef
     document.addEventListener("keydown", handleKeyDown, true);
 
     const focusTimer = setTimeout(() => {
-      if (initialFocusRef?.current) {
-        initialFocusRef.current.focus();
+      const targetRef = initialFocusRefLatest.current;
+      if (targetRef?.current) {
+        targetRef.current.focus();
       } else if (containerRef.current) {
         const first = containerRef.current.querySelector(FOCUSABLE_SELECTOR);
         if (first instanceof HTMLElement) {
@@ -100,5 +103,5 @@ export function useOverlayEffects({ open, onClose, containerRef, initialFocusRef
         previousActive.focus();
       }
     };
-  }, [open, overlayId, containerRef, initialFocusRef]);
+  }, [open, overlayId, containerRef]);
 }

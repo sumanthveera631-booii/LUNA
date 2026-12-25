@@ -1,5 +1,7 @@
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
+import io
 import logging
 from pathlib import Path
 import re
@@ -8,6 +10,7 @@ import shutil
 import time
 
 from telethon import TelegramClient, errors as tg_errors
+from telethon.tl import functions, types as tl_types
 
 from app.agent.classifier import classify_message
 from app.config import TELEGRAM_API_HASH, TELEGRAM_API_ID
@@ -57,6 +60,7 @@ class TelegramSessionExpiredError(RuntimeError):
 
 
 _AUTH_FLOWS: dict[str, dict] = {}
+_COMPLETED_QR_RESULTS: dict[str, dict] = {}
 _AUTH_IP_HITS: dict[str, list[float]] = {}
 _LIVE_CLIENTS: dict[str, TelegramClient] = {}
 _LIVE_SYNC_TASKS: dict[str, asyncio.Task] = {}
@@ -118,8 +122,169 @@ def _unlink_session_files(session_base: Path) -> None:
         if session_base.suffix == ".session"
         else Path(f"{session_base}.session")
     )
-    session_file.unlink(missing_ok=True)
-    Path(f"{session_file}-journal").unlink(missing_ok=True)
+    for candidate in (
+        session_file,
+        Path(f"{session_file}-journal"),
+        Path(f"{session_file}-wal"),
+        Path(f"{session_file}-shm"),
+    ):
+        try:
+            candidate.unlink(missing_ok=True)
+        except PermissionError as exc:
+            logger.warning("Could not delete locked file %s: %s", candidate.name, exc)
+
+
+async def _close_client_session(client) -> None:
+    """Disconnect Telethon client and explicitly close SQLite handle (prevents Windows locks)."""
+    if client is None:
+        return
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    session = getattr(client, "session", None)
+    close_fn = getattr(session, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def cleanup_stale_pending_sessions() -> int:
+    """Remove orphaned _pending_auth_*.session files left behind by reload/crash."""
+    if not TELEGRAM_PROFILES_DIR.exists():
+        return 0
+    removed = 0
+    for file_path in TELEGRAM_PROFILES_DIR.glob("_pending_auth_*.session"):
+        _unlink_session_files(file_path)
+        removed += 1
+    return removed
+
+
+def _describe_next_type(next_type) -> tuple[str | None, str]:
+    if next_type is None:
+        return None, "Resend will request another code from Telegram."
+    cls_name = type(next_type).__name__
+    if cls_name == "CodeTypeSms":
+        return "sms", "Resend will try sending the code by SMS."
+    if cls_name == "CodeTypeCall":
+        return "call", "Resend will try an automated verification phone call."
+    if cls_name == "CodeTypeMissedCall":
+        return "missed_call", "Resend will try a missed verification call."
+    if cls_name == "CodeTypeFlashCall":
+        return "flash_call", "Resend will try a brief flash call."
+    if cls_name == "CodeTypeFragmentSms":
+        return "fragment", "Next method uses Fragment SMS (unsupported here; use QR code instead)."
+    return cls_name, "Resend will ask Telegram for the next delivery method."
+
+
+def _describe_sent_code(sent) -> dict:
+    """Inspect Telethon SentCode.type and SentCode.next_type into safe user guidance."""
+    sent_type = getattr(sent, "type", None)
+    next_type = getattr(sent, "next_type", None)
+    next_key, resend_message = _describe_next_type(next_type)
+
+    if sent_type is None:
+        return {
+            "delivery_type": "app",
+            "delivery_message": "Code sent to your Telegram app (check your 'Telegram' chat on any signed-in device).",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+
+    cls_name = type(sent_type).__name__
+    if cls_name == "SentCodeTypeApp":
+        return {
+            "delivery_type": "app",
+            "delivery_message": "Code sent to your Telegram app (open the 'Telegram' chat on your phone or desktop app).",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name in {"SentCodeTypeSms", "SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase"}:
+        hint = getattr(sent_type, "beginning", None)
+        extra = f" Look for phrase starting with '{hint}'." if hint else ""
+        return {
+            "delivery_type": "sms",
+            "delivery_message": f"Code sent via SMS to your phone.{extra}",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name == "SentCodeTypeCall":
+        return {
+            "delivery_type": "call",
+            "delivery_message": "Telegram is calling your phone to read the verification code aloud.",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name == "SentCodeTypeMissedCall":
+        prefix = getattr(sent_type, "prefix", "") or ""
+        return {
+            "delivery_type": "missed_call",
+            "delivery_message": f"Telegram is placing a missed call (prefix {prefix or '...'}). Enter the trailing digits.",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name == "SentCodeTypeFlashCall":
+        return {
+            "delivery_type": "flash_call",
+            "delivery_message": "Telegram is making a brief flash call to verify your number.",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name == "SentCodeTypeEmailCode":
+        pattern = getattr(sent_type, "email_pattern", "") or "your recovery email"
+        return {
+            "delivery_type": "email",
+            "delivery_message": f"Code sent to your Telegram verification email ({pattern}).",
+            "next_type": next_key,
+            "resend_message": resend_message,
+        }
+    if cls_name == "SentCodeTypeSetUpEmailRequired":
+        raise TelegramAuthError(
+            "Telegram requires configuring a login email on this account first. "
+            "Set it up in the official Telegram app, or use Sign in with QR code instead.",
+            status_code=400,
+            error_code="email_setup_required",
+        )
+    if cls_name == "SentCodeTypeFragmentSms":
+        raise TelegramAuthError(
+            "This number uses Fragment SMS verification, which isn't supported via phone code here. "
+            "Use Sign in with QR code instead.",
+            status_code=400,
+            error_code="unsupported_delivery",
+        )
+    if cls_name == "SentCodeTypeFirebaseSms":
+        raise TelegramAuthError(
+            "Telegram requested mobile Firebase verification for this attempt. "
+            "Use Sign in with QR code instead.",
+            status_code=400,
+            error_code="unsupported_delivery",
+        )
+
+    raise TelegramAuthError(
+        f"Unsupported Telegram verification method ({cls_name}). Use Sign in with QR code instead.",
+        status_code=400,
+        error_code="unsupported_delivery",
+    )
+
+
+def _render_qr_svg_data_uri(qr_url: str) -> str:
+    """Render high-contrast scannable QR SVG data URI using segno."""
+    try:
+        import segno
+    except ImportError as exc:
+        raise TelegramAuthError(
+            "QR rendering requires 'segno'. Install it with: pip install segno==1.6.1",
+            status_code=503,
+            error_code="missing_qr_package",
+        ) from exc
+
+    buf = io.BytesIO()
+    qr = segno.make(qr_url, error="m")
+    qr.save(buf, kind="svg", scale=6, border=2, dark="#000000", light="#FFFFFF")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
 
 
 def _map_telethon_error(exc: Exception) -> TelegramAuthError:
@@ -191,6 +356,12 @@ def _map_telethon_error(exc: Exception) -> TelegramAuthError:
             "This phone number is restricted by Telegram.",
             status_code=403,
             error_code="phone_banned",
+        )
+    if isinstance(exc, getattr(tg_errors, "PhoneNumberUnoccupiedError", ())):
+        return TelegramAuthError(
+            "No Telegram account exists for this number. LUNA cannot create new Telegram accounts — register in the official Telegram app first.",
+            status_code=400,
+            error_code="account_not_found",
         )
     return TelegramAuthError(
         "Telegram sign-in failed. Please verify your details and try again.",
@@ -389,20 +560,6 @@ def _get_retention_days() -> int:
     if res.data and res.data[0].get("commercial_retention_days"):
         return int(res.data[0]["commercial_retention_days"])
     return 90
-
-
-def _tg_message_exists(external_id: str, account_key: str) -> bool:
-    db = _require_supabase()
-    existing = (
-        db.table("messages")
-        .select("id")
-        .eq("platform", "telegram")
-        .eq("external_id", external_id)
-        .eq("account_key", account_key)
-        .limit(1)
-        .execute()
-    )
-    return bool(existing.data)
 
 
 def _log_tg_audit(
@@ -871,71 +1028,6 @@ def _matches_keywords(text: str, keywords: tuple[str, ...]) -> bool:
         elif kw in text:
             return True
     return False
-
-
-def classify_telegram_entity(
-    name: str,
-    username: str,
-    entity_type: str,
-    last_message: str,
-    unread_count: int = 0,
-) -> dict:
-    """Fast deterministic smart classifier for Telegram contacts, groups, channels, and bots."""
-    clean_name = (name or "").strip()
-    clean_user = (username or "").strip().lower()
-    clean_type = (entity_type or "").strip().lower()
-    combined = f"{clean_name} {clean_user} {last_message or ''}".lower()
-
-    if clean_type == "bot" or clean_user.endswith("bot"):
-        return {
-            "smart_category": "BOTS",
-            "is_unnecessary": False,
-            "recommended_action": "KEEP",
-        }
-
-    if _matches_keywords(combined, TRADING_SPAM_KEYWORDS):
-        return {
-            "smart_category": "TRADING_SPAM",
-            "is_unnecessary": True,
-            "recommended_action": "LEAVE",
-        }
-
-    if _matches_keywords(combined, MOVIES_MEDIA_KEYWORDS):
-        return {
-            "smart_category": "MOVIES_MEDIA",
-            "is_unnecessary": False,
-            "recommended_action": "KEEP",
-        }
-
-    if _matches_keywords(combined, SHOPPING_DEALS_KEYWORDS):
-        return {
-            "smart_category": "SHOPPING_DEALS",
-            "is_unnecessary": False,
-            "recommended_action": "KEEP",
-        }
-
-    if _matches_keywords(combined, FACTS_LEARNING_KEYWORDS):
-        return {
-            "smart_category": "FACTS_LEARNING",
-            "is_unnecessary": False,
-            "recommended_action": "KEEP",
-        }
-
-    is_group_or_channel = clean_type in {"group", "supergroup", "channel"}
-    if is_group_or_channel and (
-        _matches_keywords(combined, AUTO_ADDED_KEYWORDS) or unread_count > 50
-    ):
-        return {
-            "smart_category": "AUTO_ADDED_UNNECESSARY",
-            "is_unnecessary": True,
-            "recommended_action": "LEAVE",
-        }
-
-    return {
-        "smart_category": "PERSONAL_OTHER",
-        "is_unnecessary": False,
-        "recommended_action": "KEEP",
-    }
 
 
 def _map_display_type(entity_type: str) -> str:
@@ -1488,12 +1580,28 @@ async def _destroy_auth_flow(flow_id: str) -> None:
     flow = _AUTH_FLOWS.pop(flow_id, None)
     if not flow:
         return
-    client = flow.get("client")
-    if client is not None:
+
+    qr_task = flow.get("qr_task")
+    if qr_task is not None and not qr_task.done():
+        qr_task.cancel()
         try:
-            await client.disconnect()
+            await qr_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    client = flow.get("client")
+    if client is not None and flow.get("phone") and flow.get("phone_code_hash"):
+        try:
+            await client(
+                functions.auth.CancelCodeRequest(
+                    phone_number=flow["phone"],
+                    phone_code_hash=flow["phone_code_hash"],
+                )
+            )
         except Exception:
             pass
+
+    await _close_client_session(client)
     temp_base = flow.get("temp_session_base")
     if temp_base is not None:
         _unlink_session_files(temp_base)
@@ -1510,6 +1618,15 @@ async def cleanup_expired_auth_flows() -> int:
     for fid in expired_ids:
         logger.info("Expired unfinished Telegram auth flow %s", fid[:8])
         await _destroy_auth_flow(fid)
+
+    stale_qr = [
+        fid
+        for fid, item in list(_COMPLETED_QR_RESULTS.items())
+        if now >= item.get("_expires_at", 0)
+    ]
+    for fid in stale_qr:
+        _COMPLETED_QR_RESULTS.pop(fid, None)
+
     return len(expired_ids)
 
 
@@ -1518,11 +1635,26 @@ async def _get_active_flow(flow_id: str) -> dict:
     flow = _AUTH_FLOWS.get(flow_id)
     if flow is None:
         raise TelegramAuthError(
-            "Sign-in session expired or cancelled. Please enter your phone number again.",
+            "Sign-in session expired, was cancelled, or backend reloaded. Please start again.",
             status_code=410,
             error_code="flow_expired",
         )
     return flow
+
+
+async def _request_resend_code(client, phone: str, phone_code_hash: str):
+    """Advance delivery method via Telethon ResendCodeRequest when callable; fallback to send_code_request for mocks."""
+    if callable(client):
+        try:
+            return await client(
+                functions.auth.ResendCodeRequest(
+                    phone_number=phone,
+                    phone_code_hash=phone_code_hash,
+                )
+            )
+        except TypeError:
+            pass
+    return await client.send_code_request(phone)
 
 
 async def start_telegram_auth(
@@ -1541,17 +1673,16 @@ async def start_telegram_auth(
     try:
         await client.connect()
         sent = await client.send_code_request(normalized_phone)
+        delivery = _describe_sent_code(sent)
     except Exception as exc:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _close_client_session(client)
         _unlink_session_files(temp_base)
         raise _map_telethon_error(exc) from exc
 
     now = time.monotonic()
     _AUTH_FLOWS[flow_id] = {
         "flow_id": flow_id,
+        "mode": "phone",
         "client": client,
         "phone": normalized_phone,
         "phone_code_hash": sent.phone_code_hash,
@@ -1564,19 +1695,26 @@ async def start_telegram_auth(
         "attempts": 0,
     }
     masked = _mask_phone(normalized_phone)
-    logger.info("Started Telegram auth flow %s for %s", flow_id[:8], masked)
+    logger.info(
+        "Started Telegram auth flow %s for %s (delivery=%s, next=%s)",
+        flow_id[:8],
+        masked,
+        delivery["delivery_type"],
+        delivery["next_type"],
+    )
     return {
         "flow_id": flow_id,
         "status": "CODE_SENT",
         "step": "code",
         "masked_phone": masked,
+        **delivery,
         "resend_after": AUTH_RESEND_COOLDOWN_SECONDS,
         "expires_in": AUTH_FLOW_TTL_SECONDS,
     }
 
 
 async def resend_telegram_auth_code(flow_id: str) -> dict:
-    """Resend the Telegram login code using the existing flow client and session."""
+    """Resend the Telegram login code using the existing flow client and phone_code_hash."""
     flow = await _get_active_flow(flow_id)
     now = time.monotonic()
     elapsed = now - flow.get("last_sent_at", 0)
@@ -1594,22 +1732,36 @@ async def resend_telegram_auth_code(flow_id: str) -> dict:
         is_conn = getattr(client, "is_connected", None)
         if not (is_conn() if callable(is_conn) else True):
             await client.connect()
-        sent = await client.send_code_request(flow["phone"])
+        sent = await _request_resend_code(
+            client, flow["phone"], flow["phone_code_hash"]
+        )
+        delivery = _describe_sent_code(sent)
     except Exception as exc:
         mapped = _map_telethon_error(exc)
-        if mapped.error_code in {"phone_banned", "invalid_phone"}:
+        if mapped.error_code in {
+            "phone_banned",
+            "invalid_phone",
+            "email_setup_required",
+            "unsupported_delivery",
+            "code_expired",
+        }:
             await _destroy_auth_flow(flow_id)
         raise mapped from exc
 
     flow["phone_code_hash"] = sent.phone_code_hash
     flow["last_sent_at"] = now
     flow["expires_at"] = now + AUTH_FLOW_TTL_SECONDS
-    logger.info("Resent Telegram auth code for flow %s", flow_id[:8])
+    logger.info(
+        "Resent Telegram auth code for flow %s (delivery=%s)",
+        flow_id[:8],
+        delivery["delivery_type"],
+    )
     return {
         "flow_id": flow_id,
         "status": "CODE_SENT",
         "step": "code",
         "masked_phone": _mask_phone(flow["phone"]),
+        **delivery,
         "resend_after": AUTH_RESEND_COOLDOWN_SECONDS,
         "expires_in": AUTH_FLOW_TTL_SECONDS,
     }
@@ -1634,7 +1786,7 @@ async def _finalize_auth_flow(flow_id: str) -> dict:
             or me.username
             or account_key
         )
-        await client.disconnect()
+        await _close_client_session(client)
     except Exception as exc:
         await _destroy_auth_flow(flow_id)
         raise _map_telethon_error(exc) from exc
@@ -1645,7 +1797,12 @@ async def _finalize_auth_flow(flow_id: str) -> dict:
     await stop_live_telegram_client(account_key)
     target_file = get_telegram_session_path(account_key)
     temp_session_file = Path(f"{temp_base}.session")
-    Path(f"{target_file}-journal").unlink(missing_ok=True)
+    for lock_file in (
+        Path(f"{target_file}-journal"),
+        Path(f"{target_file}-wal"),
+        Path(f"{target_file}-shm"),
+    ):
+        lock_file.unlink(missing_ok=True)
     if temp_session_file.exists():
         shutil.move(str(temp_session_file), str(target_file))
     _unlink_session_files(temp_base)
@@ -1664,7 +1821,11 @@ async def _finalize_auth_flow(flow_id: str) -> dict:
             None,
             None,
             False,
-            {"account_key": account_key, "reconnected": bool(flow.get("reconnect_account_key"))},
+            {
+                "account_key": account_key,
+                "mode": flow.get("mode", "phone"),
+                "reconnected": bool(flow.get("reconnect_account_key")),
+            },
         )
 
     sync_started = False
@@ -1682,6 +1843,163 @@ async def _finalize_auth_flow(flow_id: str) -> dict:
         "account_key": account_key,
         "display_name": display_name,
         "sync_started": sync_started,
+    }
+
+
+async def _wait_for_qr_scan(flow_id: str) -> None:
+    flow = _AUTH_FLOWS.get(flow_id)
+    if not flow:
+        return
+    qr_login = flow.get("qr_login")
+    session_pwd_err = getattr(tg_errors, "SessionPasswordNeededError", None)
+    try:
+        await qr_login.wait()
+        result = await _finalize_auth_flow(flow_id)
+        _COMPLETED_QR_RESULTS[flow_id] = {
+            **result,
+            "_expires_at": time.monotonic() + 60,
+        }
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        if flow_id in _AUTH_FLOWS:
+            _AUTH_FLOWS[flow_id]["qr_status"] = "EXPIRED"
+    except Exception as exc:
+        if session_pwd_err is not None and isinstance(exc, session_pwd_err):
+            if flow_id in _AUTH_FLOWS:
+                _AUTH_FLOWS[flow_id]["step"] = "password"
+                _AUTH_FLOWS[flow_id]["qr_status"] = "PASSWORD_REQUIRED"
+                _AUTH_FLOWS[flow_id]["attempts"] = 0
+                _AUTH_FLOWS[flow_id]["expires_at"] = (
+                    time.monotonic() + AUTH_FLOW_TTL_SECONDS
+                )
+            return
+        if flow_id in _AUTH_FLOWS:
+            mapped = _map_telethon_error(exc)
+            _AUTH_FLOWS[flow_id]["qr_status"] = "ERROR"
+            _AUTH_FLOWS[flow_id]["qr_error"] = mapped.message
+            _AUTH_FLOWS[flow_id]["qr_error_code"] = mapped.error_code
+
+
+def _qr_seconds_remaining(qr_login) -> int:
+    expires = getattr(qr_login, "expires", None)
+    if isinstance(expires, datetime):
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        secs = int((expires - datetime.now(timezone.utc)).total_seconds())
+        return max(1, secs)
+    return 30
+
+
+async def start_telegram_qr_auth(reconnect_account_key: str | None = None) -> dict:
+    """Start an isolated Telethon QR login flow and background wait task."""
+    await cleanup_expired_auth_flows()
+    api_id, api_hash = _parse_api_credentials()
+
+    TELEGRAM_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    flow_id = secrets.token_urlsafe(24)
+    temp_base = TELEGRAM_PROFILES_DIR / f"_pending_auth_{flow_id}"
+    client = _create_auth_client(temp_base, api_id, api_hash)
+
+    try:
+        await client.connect()
+        qr_login = await client.qr_login()
+        qr_svg = _render_qr_svg_data_uri(qr_login.url)
+    except Exception as exc:
+        await _close_client_session(client)
+        _unlink_session_files(temp_base)
+        raise _map_telethon_error(exc) from exc
+
+    now = time.monotonic()
+    _AUTH_FLOWS[flow_id] = {
+        "flow_id": flow_id,
+        "mode": "qr",
+        "client": client,
+        "qr_login": qr_login,
+        "qr_status": "QR_PENDING",
+        "temp_session_base": temp_base,
+        "reconnect_account_key": reconnect_account_key,
+        "step": "qr",
+        "created_at": now,
+        "expires_at": now + AUTH_FLOW_TTL_SECONDS,
+        "attempts": 0,
+    }
+    _AUTH_FLOWS[flow_id]["qr_task"] = asyncio.create_task(_wait_for_qr_scan(flow_id))
+    logger.info("Started Telegram QR auth flow %s", flow_id[:8])
+    return {
+        "flow_id": flow_id,
+        "status": "QR_PENDING",
+        "step": "qr",
+        "qr_svg": qr_svg,
+        "expires_in": _qr_seconds_remaining(qr_login),
+        "flow_expires_in": AUTH_FLOW_TTL_SECONDS,
+    }
+
+
+async def refresh_telegram_qr_auth(flow_id: str) -> dict:
+    """Regenerate an expired QR login token and restart its wait task."""
+    flow = await _get_active_flow(flow_id)
+    if flow.get("mode") != "qr":
+        raise TelegramAuthError(
+            "This sign-in flow is not a QR session.",
+            status_code=400,
+            error_code="invalid_flow_mode",
+        )
+
+    old_task = flow.get("qr_task")
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+        try:
+            await old_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    client = flow["client"]
+    qr_login = flow["qr_login"]
+    try:
+        is_conn = getattr(client, "is_connected", None)
+        if not (is_conn() if callable(is_conn) else True):
+            await client.connect()
+        await qr_login.recreate()
+        qr_svg = _render_qr_svg_data_uri(qr_login.url)
+    except Exception as exc:
+        await _destroy_auth_flow(flow_id)
+        raise _map_telethon_error(exc) from exc
+
+    flow["qr_status"] = "QR_PENDING"
+    flow["step"] = "qr"
+    flow["expires_at"] = time.monotonic() + AUTH_FLOW_TTL_SECONDS
+    flow["qr_task"] = asyncio.create_task(_wait_for_qr_scan(flow_id))
+    return {
+        "flow_id": flow_id,
+        "status": "QR_PENDING",
+        "step": "qr",
+        "qr_svg": qr_svg,
+        "expires_in": _qr_seconds_remaining(qr_login),
+        "flow_expires_in": AUTH_FLOW_TTL_SECONDS,
+    }
+
+
+async def get_telegram_qr_status(flow_id: str) -> dict:
+    """Poll status of an active QR login flow (pending, expired, 2FA password, or connected)."""
+    completed = _COMPLETED_QR_RESULTS.pop(flow_id, None)
+    if completed is not None:
+        completed.pop("_expires_at", None)
+        return completed
+
+    flow = await _get_active_flow(flow_id)
+    qr_status = flow.get("qr_status", "QR_PENDING")
+    if qr_status == "ERROR":
+        err_msg = flow.get("qr_error") or "QR sign-in failed."
+        err_code = flow.get("qr_error_code") or "telegram_auth_failed"
+        await _destroy_auth_flow(flow_id)
+        raise TelegramAuthError(err_msg, status_code=400, error_code=err_code)
+
+    return {
+        "flow_id": flow_id,
+        "status": qr_status,
+        "step": flow.get("step", "qr"),
+        "expires_in": _qr_seconds_remaining(flow.get("qr_login")),
     }
 
 
@@ -1807,7 +2125,7 @@ async def remove_and_logout_telegram_profile(account_key: str) -> dict:
                     if await client.is_user_authorized():
                         await client.log_out()
                 finally:
-                    await client.disconnect()
+                    await _close_client_session(client)
         except Exception as exc:
             logger.warning("Telegram log_out skipped during removal for %s: %s", account_key, exc)
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   KeyRound,
   MessageSquare,
   Phone,
+  QrCode,
   RefreshCw,
   Shield,
   X,
@@ -19,14 +20,21 @@ export function TelegramAuthModal({
   reconnectProfile = null,
   onClose,
   onAuthenticated,
+  onOpenChats,
 }) {
-  const [step, setStep] = useState("phone"); // phone | code | password | success
+  const [method, setMethod] = useState("phone"); // phone | qr
+  const [step, setStep] = useState("phone"); // phone | code | qr | password | success
   const [flowId, setFlowId] = useState("");
   const [phone, setPhone] = useState("");
   const [maskedPhone, setMaskedPhone] = useState("");
+  const [deliveryMessage, setDeliveryMessage] = useState("");
+  const [resendMessage, setResendMessage] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [resendSeconds, setResendSeconds] = useState(0);
+  const [qrSvg, setQrSvg] = useState("");
+  const [qrSecondsLeft, setQrSecondsLeft] = useState(0);
+  const [qrExpired, setQrExpired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [connectedResult, setConnectedResult] = useState(null);
@@ -35,17 +43,9 @@ export function TelegramAuthModal({
   const phoneInputRef = useRef(null);
   const codeInputRef = useRef(null);
   const passwordInputRef = useRef(null);
+  const qrRefreshInFlightRef = useRef(false);
 
-  const activeFocusRef =
-    step === "phone"
-      ? phoneInputRef
-      : step === "code"
-        ? codeInputRef
-        : step === "password"
-          ? passwordInputRef
-          : null;
-
-  const cancelFlowSilent = async (targetFlowId) => {
+  const cancelFlowSilent = useCallback(async (targetFlowId) => {
     if (!targetFlowId) return;
     try {
       await apiRequest("/api/telegram/auth/cancel", {
@@ -55,22 +55,29 @@ export function TelegramAuthModal({
     } catch {
       // Best-effort cleanup on close/cancel.
     }
-  };
+  }, []);
 
-  const resetLocalState = () => {
+  const resetLocalState = useCallback(() => {
+    setMethod("phone");
     setStep("phone");
     setFlowId("");
     setPhone("");
     setMaskedPhone("");
+    setDeliveryMessage("");
+    setResendMessage("");
     setCode("");
     setPassword("");
     setResendSeconds(0);
+    setQrSvg("");
+    setQrSecondsLeft(0);
+    setQrExpired(false);
     setBusy(false);
     setError("");
     setConnectedResult(null);
-  };
+    qrRefreshInFlightRef.current = false;
+  }, []);
 
-  const handleClose = async () => {
+  const handleClose = useCallback(async () => {
     if (busy) return;
     const activeFlow = flowId;
     const currentStep = step;
@@ -79,20 +86,36 @@ export function TelegramAuthModal({
       await cancelFlowSilent(activeFlow);
     }
     onClose?.();
-  };
+  }, [busy, cancelFlowSilent, flowId, onClose, resetLocalState, step]);
 
   useOverlayEffects({
     open,
     onClose: handleClose,
     containerRef: panelRef,
-    initialFocusRef: activeFocusRef,
+    initialFocusRef: phoneInputRef,
   });
+
+  // Focus step-specific input cleanly when advancing steps without tearing down overlay history.
+  useEffect(() => {
+    if (!open) return undefined;
+    const target =
+      step === "code"
+        ? codeInputRef
+        : step === "password"
+          ? passwordInputRef
+          : step === "phone"
+            ? phoneInputRef
+            : null;
+    if (!target) return undefined;
+    const t = setTimeout(() => target.current?.focus(), 20);
+    return () => clearTimeout(t);
+  }, [open, step]);
 
   useEffect(() => {
     if (!open) {
       resetLocalState();
     }
-  }, [open]);
+  }, [open, resetLocalState]);
 
   useEffect(() => {
     if (!open || resendSeconds <= 0) return undefined;
@@ -102,7 +125,84 @@ export function TelegramAuthModal({
     return () => clearInterval(timer);
   }, [open, resendSeconds]);
 
-  const handleStart = async (e) => {
+  useEffect(() => {
+    if (!open || step !== "qr" || qrSecondsLeft <= 0) return undefined;
+    const timer = setInterval(() => {
+      setQrSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [open, qrSecondsLeft, step]);
+
+  const finishSuccess = useCallback(
+    async (res) => {
+      setCode("");
+      setPassword("");
+      setPhone("");
+      setFlowId("");
+      setQrSvg("");
+      setQrSecondsLeft(0);
+      setConnectedResult(res);
+      setStep("success");
+      await onAuthenticated?.(res);
+    },
+    [onAuthenticated]
+  );
+
+  const handleRefreshQr = useCallback(
+    async (targetFlowId = flowId) => {
+      if (!targetFlowId || qrRefreshInFlightRef.current) return;
+      qrRefreshInFlightRef.current = true;
+      setError("");
+      try {
+        const res = await apiRequest("/api/telegram/auth/qr/refresh", {
+          method: "POST",
+          body: JSON.stringify({ flow_id: targetFlowId }),
+        });
+        setQrSvg(res.qr_svg || "");
+        setQrSecondsLeft(Number(res.expires_in ?? 30));
+        setQrExpired(false);
+      } catch (err) {
+        setError(err.message || "Could not refresh QR code.");
+      } finally {
+        qrRefreshInFlightRef.current = false;
+      }
+    },
+    [flowId]
+  );
+
+  // Poll QR login status while scanning
+  useEffect(() => {
+    if (!open || step !== "qr" || !flowId) return undefined;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await apiRequest(
+          `/api/telegram/auth/qr/status/${encodeURIComponent(flowId)}`
+        );
+        if (cancelled) return;
+        if (res.step === "success" || res.status === "CONNECTED") {
+          await finishSuccess(res);
+        } else if (res.step === "password" || res.status === "PASSWORD_REQUIRED") {
+          setStep("password");
+        } else if (res.status === "EXPIRED") {
+          setQrExpired(true);
+          handleRefreshQr(flowId);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err.message || "QR login status check failed.");
+        }
+      }
+    }, 1800);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [finishSuccess, flowId, handleRefreshQr, open, step]);
+
+  const handleStartPhone = async (e) => {
     e.preventDefault();
     if (!phone.trim() || busy) return;
     setBusy(true);
@@ -117,11 +217,42 @@ export function TelegramAuthModal({
       });
       setFlowId(res.flow_id);
       setMaskedPhone(res.masked_phone || "");
+      setDeliveryMessage(res.delivery_message || "");
+      setResendMessage(res.resend_message || "");
       setCode("");
       setResendSeconds(Number(res.resend_after ?? 30));
       setStep("code");
     } catch (err) {
       setError(err.message || "Could not start Telegram sign-in.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartQr = async () => {
+    if (busy) return;
+    setMethod("qr");
+    setBusy(true);
+    setError("");
+    const previousFlow = flowId;
+    if (previousFlow) {
+      setFlowId("");
+      await cancelFlowSilent(previousFlow);
+    }
+    try {
+      const res = await apiRequest("/api/telegram/auth/qr/start", {
+        method: "POST",
+        body: JSON.stringify({
+          reconnect_account_key: reconnectProfile?.account_key || null,
+        }),
+      });
+      setFlowId(res.flow_id);
+      setQrSvg(res.qr_svg || "");
+      setQrSecondsLeft(Number(res.expires_in ?? 30));
+      setQrExpired(false);
+      setStep("qr");
+    } catch (err) {
+      setError(err.message || "Could not start QR login.");
     } finally {
       setBusy(false);
     }
@@ -136,6 +267,8 @@ export function TelegramAuthModal({
         method: "POST",
         body: JSON.stringify({ flow_id: flowId }),
       });
+      setDeliveryMessage(res.delivery_message || deliveryMessage);
+      setResendMessage(res.resend_message || resendMessage);
       setResendSeconds(Number(res.resend_after ?? 30));
     } catch (err) {
       setError(err.message || "Could not resend login code.");
@@ -144,27 +277,23 @@ export function TelegramAuthModal({
     }
   };
 
-  const handleChangeNumber = async () => {
+  const handleStartOver = async () => {
     if (busy) return;
     const oldFlow = flowId;
     setFlowId("");
     setCode("");
     setPassword("");
     setMaskedPhone("");
+    setDeliveryMessage("");
+    setResendMessage("");
     setResendSeconds(0);
+    setQrSvg("");
+    setQrSecondsLeft(0);
+    setQrExpired(false);
     setError("");
+    setMethod("phone");
     setStep("phone");
     await cancelFlowSilent(oldFlow);
-  };
-
-  const finishSuccess = async (res) => {
-    setCode("");
-    setPassword("");
-    setPhone("");
-    setFlowId("");
-    setConnectedResult(res);
-    setStep("success");
-    await onAuthenticated?.(res);
   };
 
   const handleVerifyCode = async (e) => {
@@ -209,6 +338,8 @@ export function TelegramAuthModal({
   };
 
   const isReconnect = Boolean(reconnectProfile);
+  const activeFlowStep =
+    step === "code" || step === "password" || step === "qr";
 
   return (
     <AnimatePresence>
@@ -219,7 +350,10 @@ export function TelegramAuthModal({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
-            onClick={handleClose}
+            onClick={() => {
+              // Ignore accidental backdrop clicks while an auth code/QR/2FA flow is active.
+              if (!activeFlowStep) handleClose();
+            }}
             className="fixed inset-0"
             style={{ backgroundColor: "var(--scrim)" }}
           />
@@ -280,6 +414,44 @@ export function TelegramAuthModal({
                 </button>
               </div>
 
+              {(step === "phone" || step === "qr") && (
+                <div className="neu-inset mt-4 grid grid-cols-2 gap-1 p-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      if (step === "qr") handleStartOver();
+                      else setMethod("phone");
+                    }}
+                    className="luna-focus tap-target-sm-md inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor:
+                        method === "phone" ? "var(--primary)" : "transparent",
+                      color:
+                        method === "phone" ? "#FFFFFF" : "var(--text-secondary)",
+                    }}
+                  >
+                    <Phone className="h-3.5 w-3.5" />
+                    <span>Phone code</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleStartQr}
+                    className="luna-focus tap-target-sm-md inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                    style={{
+                      backgroundColor:
+                        method === "qr" ? "var(--primary)" : "transparent",
+                      color:
+                        method === "qr" ? "#FFFFFF" : "var(--text-secondary)",
+                    }}
+                  >
+                    <QrCode className="h-3.5 w-3.5" />
+                    <span>Sign in with QR</span>
+                  </button>
+                </div>
+              )}
+
               {error && (
                 <div
                   className="neu-inset mt-4 flex items-start gap-2 p-3 text-xs"
@@ -298,7 +470,7 @@ export function TelegramAuthModal({
 
               {/* Step 1: Phone Number */}
               {step === "phone" && (
-                <form onSubmit={handleStart} className="mt-5 space-y-4">
+                <form onSubmit={handleStartPhone} className="mt-4 space-y-4">
                   <div>
                     <label
                       htmlFor="tg-auth-phone"
@@ -316,7 +488,7 @@ export function TelegramAuthModal({
                       required
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
-                      placeholder="+1 415 555 0123"
+                      placeholder="+14155550123"
                       className="luna-focus neu-inset font-mono-code tap-target mt-2 w-full px-3.5 py-2.5 text-base md:text-sm"
                       style={{ backgroundColor: "var(--surface)" }}
                     />
@@ -324,18 +496,18 @@ export function TelegramAuthModal({
                       className="mt-2 text-xs leading-relaxed"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      Include the leading + and country code. LUNA will send a sign-in request through Telegram.
+                      Sign in to an existing Telegram account only — LUNA cannot create a new Telegram account.
                     </p>
                   </div>
 
                   <div className="neu-inset flex items-start gap-2 p-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
                     <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
                     <span>
-                      Local-only endpoint: codes and passwords are never saved in browser storage or logs.
+                      Local-only sign-in. Phone numbers, codes, and passwords are never saved in browser storage.
                     </span>
                   </div>
 
-                  <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                  <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
                     <button
                       type="button"
                       disabled={busy}
@@ -355,18 +527,96 @@ export function TelegramAuthModal({
                 </form>
               )}
 
-              {/* Step 2: Login Code */}
-              {step === "code" && (
-                <form onSubmit={handleVerifyCode} className="mt-5 space-y-4">
+              {/* Step 1b: QR Code Scan */}
+              {step === "qr" && (
+                <div className="mt-4 space-y-4">
                   <div
                     className="neu-inset p-3 text-xs leading-relaxed"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    Code sent for{" "}
-                    <span className="font-mono-code font-semibold">
-                      {maskedPhone || "your number"}
-                    </span>
-                    . Check your <strong>Telegram app</strong> — login codes usually arrive inside Telegram first rather than by SMS.
+                    Open Telegram on your phone → <strong>Settings → Devices → Link Desktop Device</strong> and scan this code. Existing accounts only.
+                  </div>
+
+                  <div className="flex flex-col items-center justify-center gap-3">
+                    {qrSvg ? (
+                      <div className="rounded-2xl bg-white p-3">
+                        <img
+                          src={qrSvg}
+                          alt="Telegram login QR code"
+                          className="h-48 w-48"
+                        />
+                      </div>
+                    ) : (
+                      <div className="luna-skeleton h-52 w-52" />
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+                      <span
+                        className="font-mono-code"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {qrExpired
+                          ? "Refreshing expired QR..."
+                          : `Expires in ${qrSecondsLeft}s`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleRefreshQr(flowId)}
+                        className="luna-focus neu-chip inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold"
+                        style={{
+                          backgroundColor: "var(--surface-secondary)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>Refresh QR</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-between">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleStartOver}
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary w-full sm:w-auto"
+                    >
+                      Use phone number
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleClose}
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary w-full sm:w-auto"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Step 2: Login Code */}
+              {step === "code" && (
+                <form onSubmit={handleVerifyCode} className="mt-4 space-y-4">
+                  <div
+                    className="neu-inset space-y-1.5 p-3 text-xs leading-relaxed"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <div>
+                      For{" "}
+                      <span className="font-mono-code font-semibold">
+                        {maskedPhone || "your number"}
+                      </span>
+                      :{" "}
+                      {deliveryMessage ||
+                        "Check your Telegram app for the login code."}
+                    </div>
+                    {resendMessage && (
+                      <div style={{ color: "var(--text-muted)" }}>
+                        {resendMessage}
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -396,7 +646,7 @@ export function TelegramAuthModal({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={handleChangeNumber}
+                      onClick={handleStartOver}
                       className="luna-focus neu-chip inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold"
                       style={{
                         backgroundColor: "var(--surface-secondary)",
@@ -426,7 +676,7 @@ export function TelegramAuthModal({
                     </button>
                   </div>
 
-                  <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                  <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
                     <button
                       type="button"
                       disabled={busy}
@@ -448,12 +698,12 @@ export function TelegramAuthModal({
 
               {/* Step 3: 2FA Password */}
               {step === "password" && (
-                <form onSubmit={handleVerifyPassword} className="mt-5 space-y-4">
+                <form onSubmit={handleVerifyPassword} className="mt-4 space-y-4">
                   <div
                     className="neu-inset p-3 text-xs leading-relaxed"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    Two-step verification is enabled on this Telegram account. Enter your cloud password to continue.
+                    Two-step verification is enabled on this Telegram account. Enter your cloud password to finish signing in.
                   </div>
 
                   <div>
@@ -479,11 +729,11 @@ export function TelegramAuthModal({
                     />
                   </div>
 
-                  <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                  <div className="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:justify-end">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={handleChangeNumber}
+                      onClick={handleStartOver}
                       className="luna-focus neu-button tap-target luna-btn luna-btn-secondary w-full sm:w-auto"
                     >
                       Start over
@@ -501,7 +751,7 @@ export function TelegramAuthModal({
 
               {/* Step 4: Success */}
               {step === "success" && (
-                <div className="mt-5 space-y-4">
+                <div className="mt-4 space-y-4">
                   <div className="neu-inset flex items-start gap-3 p-4">
                     <CheckCircle2
                       className="mt-0.5 h-5 w-5 shrink-0"
@@ -521,22 +771,35 @@ export function TelegramAuthModal({
                         className="text-xs"
                         style={{ color: "var(--text-secondary)" }}
                       >
-                        Account is now active and syncing dialogs in the background.
+                        Account is active and syncing chats in the background.
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex justify-end">
+                  <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                     <button
                       type="button"
                       onClick={() => {
                         resetLocalState();
                         onClose?.();
                       }}
-                      className="luna-focus neu-button tap-target luna-btn luna-btn-primary w-full sm:w-auto"
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary w-full sm:w-auto"
                     >
                       Done
                     </button>
+                    {onOpenChats && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetLocalState();
+                          onClose?.();
+                          onOpenChats();
+                        }}
+                        className="luna-focus neu-button tap-target luna-btn luna-btn-primary w-full sm:w-auto"
+                      >
+                        Open Chats
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
