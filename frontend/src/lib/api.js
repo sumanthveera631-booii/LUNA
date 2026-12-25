@@ -5,10 +5,11 @@ const API_KEY = (import.meta.env.VITE_LUNA_API_KEY || "").trim();
 
 export async function apiRequest(path, options = {}) {
   const authHeaders = API_KEY ? { "X-LUNA-API-KEY": API_KEY } : {};
+  const hasBody = options.body !== undefined && options.body !== null;
   const response = await fetch(`${API_URL}${path}`, {
     ...options,
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...authHeaders,
       ...(options.headers || {}),
     },

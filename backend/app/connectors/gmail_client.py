@@ -517,18 +517,32 @@ def triage_unread_emails(
     return counts
 
 
+def _is_missing_scan_jobs_account_key_error(exc: Exception) -> bool:
+    """Detect PostgreSQL 42703 when scan_jobs.account_key migration has not been run yet."""
+    msg = str(exc).lower()
+    return ("42703" in msg or "does not exist" in msg) and "account_key" in msg
+
+
 def _get_or_create_scan_job(account_key: str) -> dict:
     """Resume the latest active/paused Gmail scan job for account_key or start a new one."""
     db = _require_supabase()
-    latest = (
-        db.table("scan_jobs")
-        .select("*")
-        .eq("platform", "gmail")
-        .eq("account_key", account_key)
-        .order("started_at", desc=True)
-        .limit(1)
-        .execute()
-    )
+    try:
+        latest = (
+            db.table("scan_jobs")
+            .select("*")
+            .eq("platform", "gmail")
+            .eq("account_key", account_key)
+            .order("started_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        if _is_missing_scan_jobs_account_key_error(exc):
+            raise RuntimeError(
+                "Database migration required: run backend/migrations/001_add_account_key_to_scan_jobs.sql in Supabase SQL Editor."
+            ) from exc
+        raise
+
     if latest.data:
         job = latest.data[0]
         if (
@@ -541,24 +555,31 @@ def _get_or_create_scan_job(account_key: str) -> dict:
             return job
 
     now = datetime.now(timezone.utc).isoformat()
-    created = (
-        db.table("scan_jobs")
-        .insert(
-            {
-                "platform": "gmail",
-                "account_key": account_key,
-                "next_page_token": None,
-                "status": "RUNNING",
-                "total_processed": 0,
-                "total_classified": 0,
-                "total_skipped": 0,
-                "total_failed": 0,
-                "started_at": now,
-                "updated_at": now,
-            }
+    try:
+        created = (
+            db.table("scan_jobs")
+            .insert(
+                {
+                    "platform": "gmail",
+                    "account_key": account_key,
+                    "next_page_token": None,
+                    "status": "RUNNING",
+                    "total_processed": 0,
+                    "total_classified": 0,
+                    "total_skipped": 0,
+                    "total_failed": 0,
+                    "started_at": now,
+                    "updated_at": now,
+                }
+            )
+            .execute()
         )
-        .execute()
-    )
+    except Exception as exc:
+        if _is_missing_scan_jobs_account_key_error(exc):
+            raise RuntimeError(
+                "Database migration required: run backend/migrations/001_add_account_key_to_scan_jobs.sql in Supabase SQL Editor."
+            ) from exc
+        raise
     return created.data[0]
 
 
@@ -705,15 +726,24 @@ def get_latest_scan_status(account_key: str | None = None) -> dict | None:
     if not target_key:
         return None
 
-    res = (
-        db.table("scan_jobs")
-        .select("*")
-        .eq("platform", "gmail")
-        .eq("account_key", target_key)
-        .order("started_at", desc=True)
-        .limit(1)
-        .execute()
-    )
+    try:
+        res = (
+            db.table("scan_jobs")
+            .select("*")
+            .eq("platform", "gmail")
+            .eq("account_key", target_key)
+            .order("started_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        if _is_missing_scan_jobs_account_key_error(exc):
+            logger.warning(
+                "scan_jobs.account_key column missing; run backend/migrations/001_add_account_key_to_scan_jobs.sql"
+            )
+            return None
+        raise
+
     row = res.data[0] if res.data else None
     if row and row.get("account_key") == target_key:
         return row
@@ -888,18 +918,27 @@ def get_system_stats(
             latest_scan = get_latest_scan_status(account_key=scoped_keys[0])
         elif scoped_keys:
             db = _require_supabase()
-            res = (
-                db.table("scan_jobs")
-                .select("*")
-                .eq("platform", "gmail")
-                .in_("account_key", scoped_keys)
-                .order("started_at", desc=True)
-                .limit(1)
-                .execute()
-            )
-            candidate = res.data[0] if res.data else None
-            if candidate and candidate.get("account_key") in scoped_keys:
-                latest_scan = candidate
+            try:
+                res = (
+                    db.table("scan_jobs")
+                    .select("*")
+                    .eq("platform", "gmail")
+                    .in_("account_key", scoped_keys)
+                    .order("started_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                candidate = res.data[0] if res.data else None
+                if candidate and candidate.get("account_key") in scoped_keys:
+                    latest_scan = candidate
+            except Exception as exc:
+                if _is_missing_scan_jobs_account_key_error(exc):
+                    logger.warning(
+                        "scan_jobs.account_key column missing; run backend/migrations/001_add_account_key_to_scan_jobs.sql"
+                    )
+                    latest_scan = None
+                else:
+                    raise
         else:
             latest_scan = get_latest_scan_status()
 
