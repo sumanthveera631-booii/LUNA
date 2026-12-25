@@ -10,6 +10,7 @@ from app.connectors.gmail_client import (
     triage_unread_emails,
 )
 from app.connectors.telegram_client import (
+    cleanup_expired_auth_flows,
     has_any_telegram_session,
     triage_telegram_dialogs,
 )
@@ -337,6 +338,15 @@ def start_scheduler(paused_jobs: set[str] | list[str] | None = None) -> None:
         hour=9,
         minute=0,
         id="run_commercial_cleanup_cycle",
+        max_instances=1,
+        replace_existing=True,
+    )
+
+    scheduler.add_job(
+        cleanup_expired_auth_flows,
+        trigger="interval",
+        minutes=1,
+        id="cleanup_expired_telegram_auth_flows",
         max_instances=1,
         replace_existing=True,
     )

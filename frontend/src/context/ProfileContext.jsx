@@ -28,6 +28,7 @@ const ProfileContext = createContext({
   refreshProfiles: async () => {},
   switchProfile: async () => {},
   addGmailProfile: async () => {},
+  activateSavedTelegramProfile: async () => {},
   removeProfile: async () => {},
   registerBeforeSwitch: () => () => {},
 });
@@ -207,6 +208,29 @@ export function ProfileProvider({ children }) {
     }
   }, [refreshProfiles, runBeforeSwitch]);
 
+  const activateSavedTelegramProfile = useCallback(
+    async (profile) => {
+      if (!profile?.account_key) {
+        await refreshProfiles();
+        return null;
+      }
+      await runBeforeSwitch();
+      setTelegramProfiles((prev) => {
+        const exists = prev.some((p) => p.account_key === profile.account_key);
+        const updated = prev.map((p) =>
+          p.account_key === profile.account_key
+            ? { ...p, ...profile, is_active: true }
+            : { ...p, is_active: false }
+        );
+        return exists ? updated : [...updated, { ...profile, is_active: true }];
+      });
+      setActiveTelegram({ ...profile, is_active: true });
+      writeStorage(STORAGE_TELEGRAM_KEY, profile.account_key);
+      return profile;
+    },
+    [refreshProfiles, runBeforeSwitch]
+  );
+
   const removeProfile = useCallback(
     async (platform, accountKey) => {
       setSwitching(true);
@@ -289,6 +313,7 @@ export function ProfileProvider({ children }) {
         refreshProfiles,
         switchProfile,
         addGmailProfile,
+        activateSavedTelegramProfile,
         removeProfile,
         registerBeforeSwitch,
       }}

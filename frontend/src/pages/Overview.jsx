@@ -5,11 +5,11 @@ import {
   CheckCircle2,
   Clock,
   Layers,
+  MessageSquare,
   Play,
   RefreshCw,
   ShieldAlert,
   Sparkles,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
@@ -334,19 +334,20 @@ export default function Overview() {
             </div>
           ) : (
             <>
-              <div className="flex items-center gap-2">
-                <Terminal className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                <h3 className="text-sm font-bold">Connect a Telegram session</h3>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <MessageSquare className="h-4 w-4" style={{ color: "var(--accent)" }} />
+                  <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+                    No Telegram account connected. Add an account in Settings to begin.
+                  </span>
+                </div>
+                <Link
+                  to="/settings"
+                  className="luna-focus neu-button tap-target luna-btn luna-btn-primary"
+                >
+                  Go to Settings
+                </Link>
               </div>
-              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                Authenticate once from the backend terminal to generate an isolated session file:
-              </p>
-              <pre
-                className="neu-inset font-mono-code overflow-x-auto p-3 text-xs"
-                style={{ color: "var(--text-primary)" }}
-              >
-                cd backend && python -m app.connectors.telegram_client
-              </pre>
             </>
           )}
         </section>

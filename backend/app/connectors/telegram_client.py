@@ -1,15 +1,20 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import re
+import secrets
 import shutil
+import time
 
-from telethon import TelegramClient
+from telethon import TelegramClient, errors as tg_errors
 
 from app.agent.classifier import classify_message
 from app.config import TELEGRAM_API_HASH, TELEGRAM_API_ID
 from app.connectors.profile_manager import (
     BACKEND_DIR,
+    TELEGRAM_PROFILES_DIR,
+    delete_profile,
     get_active_profile,
     get_telegram_session_path,
     register_profile,
@@ -17,9 +22,44 @@ from app.connectors.profile_manager import (
 )
 from app.db.supabase_client import get_existing_external_ids, supabase
 
+logger = logging.getLogger(__name__)
+
 LEGACY_SESSION_FILE = BACKEND_DIR / "luna_telegram.session"
 
 PRIORITY_TO_URGENCY = {"HIGH": 5, "MEDIUM": 3, "LOW": 1}
+
+AUTH_FLOW_TTL_SECONDS = 300
+AUTH_RESEND_COOLDOWN_SECONDS = 30
+AUTH_MAX_ATTEMPTS = 5
+AUTH_IP_WINDOW_SECONDS = 60
+AUTH_IP_MAX_REQUESTS = 20
+
+
+class TelegramAuthError(Exception):
+    """Structured user-safe Telegram sign-in error."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        error_code: str = "telegram_auth_error",
+        retry_after: int | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after = retry_after
+
+
+class TelegramSessionExpiredError(RuntimeError):
+    """Raised when a saved Telegram session is missing, expired, or logged out."""
+
+
+_AUTH_FLOWS: dict[str, dict] = {}
+_AUTH_IP_HITS: dict[str, list[float]] = {}
+_LIVE_CLIENTS: dict[str, TelegramClient] = {}
+_LIVE_SYNC_TASKS: dict[str, asyncio.Task] = {}
 
 
 def _require_supabase():
@@ -30,14 +70,154 @@ def _require_supabase():
 
 def _parse_api_credentials() -> tuple[int, str]:
     if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        raise RuntimeError(
-            "TELEGRAM_API_ID and TELEGRAM_API_HASH are required in backend/.env. "
-            "Run 'python -m app.connectors.telegram_client' once to log in."
+        raise TelegramAuthError(
+            "Telegram API credentials (TELEGRAM_API_ID and TELEGRAM_API_HASH) "
+            "are missing in backend/.env.",
+            status_code=503,
+            error_code="missing_credentials",
         )
     try:
         return int(TELEGRAM_API_ID), TELEGRAM_API_HASH
     except ValueError as exc:
-        raise RuntimeError("TELEGRAM_API_ID must be a valid integer.") from exc
+        raise TelegramAuthError(
+            "TELEGRAM_API_ID must be a valid integer in backend/.env.",
+            status_code=503,
+            error_code="invalid_credentials",
+        ) from exc
+
+
+def _mask_phone(phone: str) -> str:
+    """Mask phone number for logs and UI confirmation, keeping only country prefix & last 2 digits."""
+    clean = re.sub(r"\s+", "", phone or "")
+    if len(clean) <= 4:
+        return "***"
+    prefix_len = 2 if clean.startswith("+") else 1
+    return f"{clean[:prefix_len]}{'*' * (len(clean) - prefix_len - 2)}{clean[-2:]}"
+
+
+def _normalize_phone(raw_phone: str) -> str:
+    """Normalize phone number and require leading country code (+)."""
+    stripped = re.sub(r"[\s().-]+", "", raw_phone or "")
+    if not re.fullmatch(r"\+[1-9]\d{6,14}", stripped):
+        raise TelegramAuthError(
+            "Enter a valid phone number with country code (for example, +14155550123).",
+            status_code=400,
+            error_code="invalid_phone",
+        )
+    return stripped
+
+
+def _create_auth_client(session_base: Path, api_id: int, api_hash: str) -> TelegramClient:
+    """Factory for Telethon sign-in clients (isolated for clean mocking)."""
+    return TelegramClient(str(session_base), api_id, api_hash)
+
+
+def _unlink_session_files(session_base: Path) -> None:
+    session_file = (
+        session_base
+        if session_base.suffix == ".session"
+        else Path(f"{session_base}.session")
+    )
+    session_file.unlink(missing_ok=True)
+    Path(f"{session_file}-journal").unlink(missing_ok=True)
+
+
+def _map_telethon_error(exc: Exception) -> TelegramAuthError:
+    if isinstance(exc, TelegramAuthError):
+        return exc
+
+    flood_types = tuple(
+        cls
+        for cls in (
+            getattr(tg_errors, "FloodWaitError", None),
+            getattr(tg_errors, "FloodTestPhoneWaitError", None),
+            getattr(tg_errors, "FloodPremiumWaitError", None),
+        )
+        if cls is not None
+    )
+    if flood_types and isinstance(exc, flood_types):
+        wait_sec = max(1, int(getattr(exc, "seconds", 60)))
+        return TelegramAuthError(
+            f"Too many attempts. Wait {wait_sec} seconds before trying again.",
+            status_code=429,
+            error_code="flood_wait",
+            retry_after=wait_sec,
+        )
+
+    if isinstance(exc, getattr(tg_errors, "PhoneNumberInvalidError", ())):
+        return TelegramAuthError(
+            "Invalid phone number. Check the country code and digits.",
+            status_code=400,
+            error_code="invalid_phone",
+        )
+    if isinstance(
+        exc,
+        (
+            getattr(tg_errors, "PhoneCodeInvalidError", ()),
+            getattr(tg_errors, "PhoneCodeEmptyError", ()),
+        ),
+    ):
+        return TelegramAuthError(
+            "Incorrect login code. Check the Telegram app and try again.",
+            status_code=400,
+            error_code="invalid_code",
+        )
+    if isinstance(
+        exc,
+        (
+            getattr(tg_errors, "PhoneCodeExpiredError", ()),
+            getattr(tg_errors, "PhoneHashExpiredError", ()),
+        ),
+    ):
+        return TelegramAuthError(
+            "This login code has expired. Click Resend or start over.",
+            status_code=400,
+            error_code="code_expired",
+        )
+    if isinstance(
+        exc,
+        (
+            getattr(tg_errors, "PasswordHashInvalidError", ()),
+            getattr(tg_errors, "PasswordEmptyError", ()),
+        ),
+    ):
+        return TelegramAuthError(
+            "Incorrect two-step verification password.",
+            status_code=400,
+            error_code="invalid_password",
+        )
+    if isinstance(exc, getattr(tg_errors, "PhoneNumberBannedError", ())):
+        return TelegramAuthError(
+            "This phone number is restricted by Telegram.",
+            status_code=403,
+            error_code="phone_banned",
+        )
+    return TelegramAuthError(
+        "Telegram sign-in failed. Please verify your details and try again.",
+        status_code=400,
+        error_code="telegram_auth_failed",
+    )
+
+
+def check_auth_rate_limit(client_key: str) -> None:
+    """Sliding-window per-client rate limiter for Telegram auth routes."""
+    now = time.monotonic()
+    hits = [
+        ts
+        for ts in _AUTH_IP_HITS.get(client_key, [])
+        if now - ts < AUTH_IP_WINDOW_SECONDS
+    ]
+    if len(hits) >= AUTH_IP_MAX_REQUESTS:
+        retry_after = max(1, int(AUTH_IP_WINDOW_SECONDS - (now - hits[0])))
+        _AUTH_IP_HITS[client_key] = hits
+        raise TelegramAuthError(
+            f"Too many sign-in requests. Try again in {retry_after} seconds.",
+            status_code=429,
+            error_code="rate_limited",
+            retry_after=retry_after,
+        )
+    hits.append(now)
+    _AUTH_IP_HITS[client_key] = hits
 
 
 def _resolve_session_file(account_key: str | None = None) -> tuple[dict | None, Path]:
@@ -74,13 +254,16 @@ async def get_telegram_client(
     account_key: str | None = None,
 ) -> tuple[TelegramClient, str]:
     """Connect to an authorized Telethon session and auto-register legacy sessions."""
-    api_id, api_hash = _parse_api_credentials()
+    try:
+        api_id, api_hash = _parse_api_credentials()
+    except TelegramAuthError as exc:
+        raise RuntimeError(exc.message) from exc
+
     profile, session_file = await asyncio.to_thread(_resolve_session_file, account_key)
 
     if not session_file.exists():
-        raise RuntimeError(
-            "Telegram session is not authorized. "
-            "Run 'python -m app.connectors.telegram_client' once for phone/code login."
+        raise TelegramSessionExpiredError(
+            "Telegram session is missing or expired. Reconnect this account in Settings."
         )
 
     session_arg = str(session_file.with_suffix(""))
@@ -89,9 +272,8 @@ async def get_telegram_client(
 
     if not await client.is_user_authorized():
         await client.disconnect()
-        raise RuntimeError(
-            "Telegram session is not authorized. "
-            "Run 'python -m app.connectors.telegram_client' once for phone/code login."
+        raise TelegramSessionExpiredError(
+            "Telegram session expired or was logged out. Reconnect this account in Settings."
         )
 
     me = await client.get_me()
@@ -125,6 +307,74 @@ async def get_telegram_client(
         await client.connect()
 
     return client, resolved_key
+
+
+async def _acquire_telegram_client(
+    account_key: str | None = None,
+) -> tuple[TelegramClient, str, bool]:
+    """Reuse an active live sync client if present; otherwise open a short-lived client."""
+    target_key = account_key
+    if target_key is None:
+        active = await asyncio.to_thread(get_active_profile, "telegram")
+        if active:
+            target_key = active.get("account_key")
+
+    if target_key and target_key in _LIVE_CLIENTS:
+        live = _LIVE_CLIENTS[target_key]
+        is_conn = getattr(live, "is_connected", None)
+        connected = is_conn() if callable(is_conn) else True
+        if connected:
+            return live, target_key, False
+
+    client, resolved_key = await get_telegram_client(account_key=account_key)
+    return client, resolved_key, True
+
+
+async def stop_live_telegram_client(account_key: str) -> None:
+    """Stop any background sync task and disconnect the live client for account_key."""
+    task = _LIVE_SYNC_TASKS.pop(account_key, None)
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    client = _LIVE_CLIENTS.pop(account_key, None)
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def stop_all_live_telegram_clients() -> None:
+    """Disconnect all live Telegram clients on backend shutdown."""
+    for key in list(set(_LIVE_CLIENTS.keys()) | set(_LIVE_SYNC_TASKS.keys())):
+        await stop_live_telegram_client(key)
+
+
+async def _background_sync_account(account_key: str) -> None:
+    try:
+        await sync_telegram_dialogs(account_key=account_key)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Background Telegram sync failed for %s", account_key)
+
+
+async def start_live_telegram_sync(
+    account_key: str, trigger_sync: bool = True
+) -> dict:
+    """Connect and register the live Telegram client and start initial dialog sync."""
+    await stop_live_telegram_client(account_key)
+    client, resolved_key = await get_telegram_client(account_key=account_key)
+    _LIVE_CLIENTS[resolved_key] = client
+    if trigger_sync:
+        _LIVE_SYNC_TASKS[resolved_key] = asyncio.create_task(
+            _background_sync_account(resolved_key)
+        )
+    return {"account_key": resolved_key, "live_connected": True, "sync_started": trigger_sync}
 
 
 def _get_retention_days() -> int:
@@ -362,7 +612,9 @@ async def triage_telegram_dialogs(
         raise ValueError("limit must be between 1 and 100.")
 
     _require_supabase()
-    client, resolved_key = await get_telegram_client(account_key=account_key)
+    client, resolved_key, owns_client = await _acquire_telegram_client(
+        account_key=account_key
+    )
     retention_days = await asyncio.to_thread(_get_retention_days)
 
     counts = {
@@ -449,7 +701,8 @@ async def triage_telegram_dialogs(
                 counts["important"] += 1
             counts["processed"] += 1
     finally:
-        await client.disconnect()
+        if owns_client:
+            await client.disconnect()
 
     return counts
 
@@ -473,13 +726,14 @@ async def execute_approval_decision(approval_id: str, action: str) -> dict:
 
     if action == "APPROVE":
         if item.get("proposed_action") == "EXIT_GROUP":
-            client, _ = await get_telegram_client(
+            client, _, owns_client = await _acquire_telegram_client(
                 account_key=item.get("account_key")
             )
             try:
                 await client.delete_dialog(int(item["target_id"]))
             finally:
-                await client.disconnect()
+                if owns_client:
+                    await client.disconnect()
 
         return await asyncio.to_thread(
             _finalize_approval_item,
@@ -995,7 +1249,9 @@ def _format_entity_response(row: dict) -> dict:
 async def sync_telegram_dialogs(account_key: str | None = None) -> dict:
     """Sync ALL Telegram dialogs (including archived, no cap) into telegram_dialogs."""
     _require_supabase()
-    client, resolved_key = await get_telegram_client(account_key=account_key)
+    client, resolved_key, owns_client = await _acquire_telegram_client(
+        account_key=account_key
+    )
     existing_map = await asyncio.to_thread(
         _load_existing_dialog_overrides, resolved_key
     )
@@ -1009,7 +1265,8 @@ async def sync_telegram_dialogs(account_key: str | None = None) -> dict:
                 )
             )
     finally:
-        await client.disconnect()
+        if owns_client:
+            await client.disconnect()
 
     if records:
         await asyncio.to_thread(_persist_telegram_dialogs, resolved_key, records)
@@ -1155,7 +1412,9 @@ async def bulk_leave_telegram_dialogs(
     if not unique_ids:
         return {"succeeded": [], "failed": [], "total": 0}
 
-    client, resolved_key = await get_telegram_client(account_key=account_key)
+    client, resolved_key, owns_client = await _acquire_telegram_client(
+        account_key=account_key
+    )
     db = _require_supabase()
 
     def _load_person_ids() -> set[int]:
@@ -1194,7 +1453,8 @@ async def bulk_leave_telegram_dialogs(
             if index < len(unique_ids) - 1:
                 await asyncio.sleep(0.35)
     finally:
-        await client.disconnect()
+        if owns_client:
+            await client.disconnect()
 
     if succeeded:
         def _delete_synced():
@@ -1222,6 +1482,336 @@ async def bulk_leave_telegram_dialogs(
         "failed": failed,
         "total": len(unique_ids),
     }
+
+
+async def _destroy_auth_flow(flow_id: str) -> None:
+    flow = _AUTH_FLOWS.pop(flow_id, None)
+    if not flow:
+        return
+    client = flow.get("client")
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    temp_base = flow.get("temp_session_base")
+    if temp_base is not None:
+        _unlink_session_files(temp_base)
+
+
+async def cleanup_expired_auth_flows() -> int:
+    """Disconnect and delete partial session files for any sign-in flows older than 5 minutes."""
+    now = time.monotonic()
+    expired_ids = [
+        fid
+        for fid, flow in list(_AUTH_FLOWS.items())
+        if now >= flow.get("expires_at", 0)
+    ]
+    for fid in expired_ids:
+        logger.info("Expired unfinished Telegram auth flow %s", fid[:8])
+        await _destroy_auth_flow(fid)
+    return len(expired_ids)
+
+
+async def _get_active_flow(flow_id: str) -> dict:
+    await cleanup_expired_auth_flows()
+    flow = _AUTH_FLOWS.get(flow_id)
+    if flow is None:
+        raise TelegramAuthError(
+            "Sign-in session expired or cancelled. Please enter your phone number again.",
+            status_code=410,
+            error_code="flow_expired",
+        )
+    return flow
+
+
+async def start_telegram_auth(
+    phone: str, reconnect_account_key: str | None = None
+) -> dict:
+    """Start an isolated Telegram web sign-in flow and send the login code."""
+    await cleanup_expired_auth_flows()
+    api_id, api_hash = _parse_api_credentials()
+    normalized_phone = _normalize_phone(phone)
+
+    TELEGRAM_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    flow_id = secrets.token_urlsafe(24)
+    temp_base = TELEGRAM_PROFILES_DIR / f"_pending_auth_{flow_id}"
+    client = _create_auth_client(temp_base, api_id, api_hash)
+
+    try:
+        await client.connect()
+        sent = await client.send_code_request(normalized_phone)
+    except Exception as exc:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        _unlink_session_files(temp_base)
+        raise _map_telethon_error(exc) from exc
+
+    now = time.monotonic()
+    _AUTH_FLOWS[flow_id] = {
+        "flow_id": flow_id,
+        "client": client,
+        "phone": normalized_phone,
+        "phone_code_hash": sent.phone_code_hash,
+        "temp_session_base": temp_base,
+        "reconnect_account_key": reconnect_account_key,
+        "step": "code",
+        "created_at": now,
+        "last_sent_at": now,
+        "expires_at": now + AUTH_FLOW_TTL_SECONDS,
+        "attempts": 0,
+    }
+    masked = _mask_phone(normalized_phone)
+    logger.info("Started Telegram auth flow %s for %s", flow_id[:8], masked)
+    return {
+        "flow_id": flow_id,
+        "status": "CODE_SENT",
+        "step": "code",
+        "masked_phone": masked,
+        "resend_after": AUTH_RESEND_COOLDOWN_SECONDS,
+        "expires_in": AUTH_FLOW_TTL_SECONDS,
+    }
+
+
+async def resend_telegram_auth_code(flow_id: str) -> dict:
+    """Resend the Telegram login code using the existing flow client and session."""
+    flow = await _get_active_flow(flow_id)
+    now = time.monotonic()
+    elapsed = now - flow.get("last_sent_at", 0)
+    if elapsed < AUTH_RESEND_COOLDOWN_SECONDS:
+        wait_sec = max(1, int(AUTH_RESEND_COOLDOWN_SECONDS - elapsed))
+        raise TelegramAuthError(
+            f"Wait {wait_sec}s before requesting another code.",
+            status_code=429,
+            error_code="resend_cooldown",
+            retry_after=wait_sec,
+        )
+
+    client = flow["client"]
+    try:
+        is_conn = getattr(client, "is_connected", None)
+        if not (is_conn() if callable(is_conn) else True):
+            await client.connect()
+        sent = await client.send_code_request(flow["phone"])
+    except Exception as exc:
+        mapped = _map_telethon_error(exc)
+        if mapped.error_code in {"phone_banned", "invalid_phone"}:
+            await _destroy_auth_flow(flow_id)
+        raise mapped from exc
+
+    flow["phone_code_hash"] = sent.phone_code_hash
+    flow["last_sent_at"] = now
+    flow["expires_at"] = now + AUTH_FLOW_TTL_SECONDS
+    logger.info("Resent Telegram auth code for flow %s", flow_id[:8])
+    return {
+        "flow_id": flow_id,
+        "status": "CODE_SENT",
+        "step": "code",
+        "masked_phone": _mask_phone(flow["phone"]),
+        "resend_after": AUTH_RESEND_COOLDOWN_SECONDS,
+        "expires_in": AUTH_FLOW_TTL_SECONDS,
+    }
+
+
+async def _finalize_auth_flow(flow_id: str) -> dict:
+    flow = _AUTH_FLOWS.get(flow_id)
+    if flow is None:
+        raise TelegramAuthError(
+            "Sign-in session expired.",
+            status_code=410,
+            error_code="flow_expired",
+        )
+
+    client = flow["client"]
+    temp_base = flow["temp_session_base"]
+    try:
+        me = await client.get_me()
+        account_key = str(me.id)
+        display_name = (
+            f"{me.first_name or ''} {me.last_name or ''}".strip()
+            or me.username
+            or account_key
+        )
+        await client.disconnect()
+    except Exception as exc:
+        await _destroy_auth_flow(flow_id)
+        raise _map_telethon_error(exc) from exc
+
+    _AUTH_FLOWS.pop(flow_id, None)
+
+    # Disconnect any active live client before replacing session on disk so SQLite stays unlocked.
+    await stop_live_telegram_client(account_key)
+    target_file = get_telegram_session_path(account_key)
+    temp_session_file = Path(f"{temp_base}.session")
+    Path(f"{target_file}-journal").unlink(missing_ok=True)
+    if temp_session_file.exists():
+        shutil.move(str(temp_session_file), str(target_file))
+    _unlink_session_files(temp_base)
+
+    rel_ref = str(target_file.relative_to(BACKEND_DIR)).replace("\\", "/")
+    saved_profile = await asyncio.to_thread(
+        register_profile, "telegram", account_key, display_name, rel_ref, True
+    )
+    if supabase is not None:
+        await asyncio.to_thread(
+            _log_tg_audit,
+            "CONNECTED_TELEGRAM_PROFILE",
+            display_name,
+            "Authenticated Telegram account in Settings.",
+            account_key,
+            None,
+            None,
+            False,
+            {"account_key": account_key, "reconnected": bool(flow.get("reconnect_account_key"))},
+        )
+
+    sync_started = False
+    try:
+        await start_live_telegram_sync(account_key, trigger_sync=True)
+        sync_started = True
+    except Exception as exc:
+        logger.warning("Signed in %s, deferred live sync start: %s", account_key, exc)
+
+    logger.info("Completed Telegram sign-in for profile %s", account_key)
+    return {
+        "status": "CONNECTED",
+        "step": "success",
+        "profile": saved_profile,
+        "account_key": account_key,
+        "display_name": display_name,
+        "sync_started": sync_started,
+    }
+
+
+async def verify_telegram_auth_code(flow_id: str, code: str) -> dict:
+    """Verify the Telegram login code; transitions to 2FA password step if required."""
+    flow = await _get_active_flow(flow_id)
+    if flow.get("step") != "code":
+        raise TelegramAuthError(
+            "This sign-in flow is awaiting your two-step verification password.",
+            status_code=400,
+            error_code="password_required",
+        )
+
+    clean_code = re.sub(r"[\s-]+", "", code or "")
+    if not clean_code:
+        raise TelegramAuthError(
+            "Enter the login code sent to your Telegram app.",
+            status_code=400,
+            error_code="invalid_code",
+        )
+
+    flow["attempts"] = int(flow.get("attempts", 0)) + 1
+    if flow["attempts"] > AUTH_MAX_ATTEMPTS:
+        await _destroy_auth_flow(flow_id)
+        raise TelegramAuthError(
+            "Too many incorrect code attempts. Start a new sign-in session.",
+            status_code=429,
+            error_code="too_many_attempts",
+        )
+
+    client = flow["client"]
+    session_pwd_err = getattr(tg_errors, "SessionPasswordNeededError", None)
+    try:
+        is_conn = getattr(client, "is_connected", None)
+        if not (is_conn() if callable(is_conn) else True):
+            await client.connect()
+        await client.sign_in(
+            phone=flow["phone"],
+            code=clean_code,
+            phone_code_hash=flow["phone_code_hash"],
+        )
+    except Exception as exc:
+        if session_pwd_err is not None and isinstance(exc, session_pwd_err):
+            flow["step"] = "password"
+            flow["attempts"] = 0
+            flow["expires_at"] = time.monotonic() + AUTH_FLOW_TTL_SECONDS
+            logger.info("Telegram auth flow %s requires 2FA password", flow_id[:8])
+            return {
+                "flow_id": flow_id,
+                "status": "PASSWORD_REQUIRED",
+                "step": "password",
+                "expires_in": AUTH_FLOW_TTL_SECONDS,
+            }
+        mapped = _map_telethon_error(exc)
+        if mapped.error_code in {"code_expired", "flood_wait", "phone_banned"}:
+            await _destroy_auth_flow(flow_id)
+        raise mapped from exc
+
+    return await _finalize_auth_flow(flow_id)
+
+
+async def verify_telegram_auth_password(flow_id: str, password: str) -> dict:
+    """Verify the two-step verification password for an active sign-in flow."""
+    flow = await _get_active_flow(flow_id)
+    if flow.get("step") != "password":
+        raise TelegramAuthError(
+            "Enter and verify the login code first.",
+            status_code=400,
+            error_code="code_required",
+        )
+    if not (password or ""):
+        raise TelegramAuthError(
+            "Enter your two-step verification password.",
+            status_code=400,
+            error_code="invalid_password",
+        )
+
+    flow["attempts"] = int(flow.get("attempts", 0)) + 1
+    if flow["attempts"] > AUTH_MAX_ATTEMPTS:
+        await _destroy_auth_flow(flow_id)
+        raise TelegramAuthError(
+            "Too many incorrect password attempts. Start a new sign-in session.",
+            status_code=429,
+            error_code="too_many_attempts",
+        )
+
+    client = flow["client"]
+    try:
+        is_conn = getattr(client, "is_connected", None)
+        if not (is_conn() if callable(is_conn) else True):
+            await client.connect()
+        await client.sign_in(password=password)
+    except Exception as exc:
+        mapped = _map_telethon_error(exc)
+        if mapped.error_code in {"flood_wait"}:
+            await _destroy_auth_flow(flow_id)
+        raise mapped from exc
+
+    return await _finalize_auth_flow(flow_id)
+
+
+async def cancel_telegram_auth(flow_id: str) -> dict:
+    """Cancel an unfinished sign-in flow, disconnect client, and remove temp files."""
+    await _destroy_auth_flow(flow_id)
+    return {"status": "cancelled"}
+
+
+async def remove_and_logout_telegram_profile(account_key: str) -> dict:
+    """Stop live client, attempt Telegram log_out() cleanly, and remove profile + session file."""
+    await stop_live_telegram_client(account_key)
+    profile = await asyncio.to_thread(resolve_profile, "telegram", account_key)
+
+    token_ref = profile.get("token_ref") if profile else None
+    if token_ref and TELEGRAM_API_ID and TELEGRAM_API_HASH:
+        try:
+            api_id, api_hash = _parse_api_credentials()
+            ref_path = Path(token_ref)
+            session_file = ref_path if ref_path.is_absolute() else BACKEND_DIR / ref_path
+            if session_file.exists():
+                client = _create_auth_client(session_file.with_suffix(""), api_id, api_hash)
+                try:
+                    await client.connect()
+                    if await client.is_user_authorized():
+                        await client.log_out()
+                finally:
+                    await client.disconnect()
+        except Exception as exc:
+            logger.warning("Telegram log_out skipped during removal for %s: %s", account_key, exc)
+
+    return await asyncio.to_thread(delete_profile, "telegram", account_key)
 
 
 async def _authorize_session() -> None:

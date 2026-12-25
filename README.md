@@ -102,16 +102,13 @@ cp .env.example .env
 npm run dev
 ```
 
-### Telegram Userbot Setup (Telethon)
+### Telegram Setup (Telethon)
 
 1. Obtain your `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) and add `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` to `backend/.env`.
-2. Run a one-time interactive login from `backend/` to generate `luna_telegram.session` (which remains gitignored via `*.session`):
-
-```bash
-python -m app.connectors.telegram_client
-```
-
-3. **Two-Step Safety Rule:** Noisy or commercial Telegram groups are **never auto-exited**. They are staged in Supabase `approval_queue` (`status="PENDING"`), and `client.delete_dialog()` runs only after explicit `APPROVE` confirmation via `POST /api/approvals/decide`.
+2. Sign in directly from **Settings → Telegram accounts → Add Telegram account** (phone number with country code, in-app login code, optional 2FA password, with Resend countdown & Change number). Reconnects and confirmed removals (which attempt `log_out()` and delete local session files) are also handled in Settings.
+   - *(Optional headless fallback: `python -m app.connectors.telegram_client` inside `backend/`.)*
+3. **Local-Only Security Boundary:** Because LUNA does not yet enforce user login (`VITE_LUNA_API_KEY` in browser JS is not user authentication), `/api/telegram/auth/*` and Telegram session logout/delete routes only accept direct `localhost` / `127.0.0.1` / `::1` requests and enforce sliding-window rate limits without storing codes, passwords, or full phone numbers.
+4. **Two-Step Safety Rule:** Noisy or commercial Telegram groups are **never auto-exited**. They are staged in Supabase `approval_queue` (`status="PENDING"`), and `client.delete_dialog()` runs only after explicit `APPROVE` confirmation via `POST /api/approvals/decide`.
 
 ### Background Scheduler & Safe Telegram Skip
 
@@ -136,16 +133,18 @@ LUNA runs an embedded `AsyncIOScheduler` inside FastAPI's `lifespan` with 4 back
 - **Optimistic 5s Undo & Safety Guards:** Destructive or cleanup mutations open a bottom-center 5-second Undo toast (with explicit confirmation dialogs before Telegram Leave or profile removal, background cancellation if the app leaves foreground, and per-item rollback on partial failure).
 - **Dual-AI Chat Drawer:** A global bottom-right launcher (or Command Palette action) opens a half-page drawer on desktop / full-screen sheet on mobile (`ChatDrawer`) backed by `POST /api/chat/ask` with grounded citations and automatic failover between **Google Gemini** and **Groq (`openai/gpt-oss-120b`)**.
 - **Direct Gmail Deep-Links:** Gmail cards, detail sheets, and `ChatDrawer` citations open directly in the active profile's Gmail inbox (`https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>`).
-- **Multi-Profile Isolation & Global Workspace Toggle:** `PlatformToggle` (`Gmail` | `Telegram`) paired with `ProfileSwitcher` (`backend/profiles/gmail/token_*.json`, `backend/profiles/telegram/tg_*.session` in `luna_profiles`) and `LunaDataContext` SWR cache isolates stats, scan progress (`scan_jobs.account_key`), inbox pagination, Telegram Control Center, approvals, audit logs, and chat per platform and profile.
-- **Smart Telegram Categorization & Multi-Select Bulk Leave:** `TelegramControl` classifies contacts, groups, channels, and bots (`Movies & Media`, `Bots`, `Shopping Deals`, `Facts & Learning`, `Trading / Spam`, `Auto-Added / Unnecessary`, `Contacts / Other`), exposes a `Messages` tab for triaged Telegram history, and confirms + queues `POST /api/telegram/bulk-leave` (`0.35s` rate-limit pacing) with partial failure restoration.
+- **Multi-Profile Isolation & Global Workspace Toggle:** `PlatformToggle` (`Gmail` | `Telegram`) paired with `Settings` account management (`backend/profiles/gmail/token_*.json`, `backend/profiles/telegram/tg_*.session` in `luna_profiles`) and `LunaDataContext` SWR cache isolates stats, scan progress (`scan_jobs.account_key`), mail folders, Telegram Chats, approvals, audit logs, and chat per platform and profile.
+- **In-App Telegram Sign-In & Live Sync:** `TelegramAuthModal` in Settings connects new or expired Telegram accounts via local-only `/api/telegram/auth/{start,resend,verify-code,verify-password,cancel}` routes (with 5-minute temp flow expiry, rate limiting, masked phone logs, and live client activation without restarting the backend).
+- **Smart Telegram Classification & Multi-Select Bulk Leave:** `TelegramControl` (`Chats`) classifies contacts, groups, channels, and bots uncapped (including archived dialogs) by type (`Group`, `Channel`, `Bot`, `Person`), topic, and suggestion (`Keep`, `Review`, `Leave` — never `Leave` for `Person`), persists user overrides across resyncs, and confirms + queues `POST /api/telegram/bulk-leave` (`0.35s` rate-limit pacing) with partial failure restoration.
 
 ### Profile & Core API Endpoints
 
 - `GET /api/profiles`, `POST /api/profiles/activate`, `POST /api/profiles/gmail/add`, `DELETE /api/profiles/{platform}/{account_key}`
+- `POST /api/telegram/auth/start`, `POST /api/telegram/auth/resend`, `POST /api/telegram/auth/verify-code`, `POST /api/telegram/auth/verify-password`, `POST /api/telegram/auth/cancel` *(local-only, rate-limited)*
 - `GET /api/stats?platform=...&account_key=...` — category counts, cleanup metrics, and profile-scoped `scan_jobs` status
-- `GET /api/telegram/entities?limit=300&account_key=...` & `POST /api/telegram/bulk-leave` — smart Telegram entity classification and rate-limited bulk dialog exit
+- `GET /api/telegram/entities?account_key=...&refresh=...`, `POST /api/telegram/sync`, `POST /api/telegram/dialogs/{dialog_id}/suggestion`, `POST /api/telegram/bulk-leave` — uncapped Telegram dialog sync, persistent user overrides, and rate-limited bulk leave
 - `POST /api/chat/ask` — grounded Dual-AI Q&A scoped by `platform`, `account_key` / `account_keys`
-- `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `GET /api/scan/status`, `POST /api/triage/telegram` (all accept optional `account_key`, returning `404` for unknown keys)
+- `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `POST /api/classify/gmail`, `GET /api/scan/status`, `POST /api/triage/telegram` (all accept optional `account_key`, returning `404` for unknown keys)
 - `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide`
 - **Mobile PWA:** Configured via `frontend/public/manifest.json` (`display: "standalone"`). Open LUNA in Chrome/Edge or iOS Safari and choose **Add to Home Screen / Install App**.
 

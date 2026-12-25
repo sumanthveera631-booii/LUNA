@@ -5,13 +5,14 @@ import {
   MessageSquare,
   Play,
   Plus,
+  RefreshCw,
   Save,
   ScrollText,
   Server,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
+import { TelegramAuthModal } from "../components/TelegramAuthModal.jsx";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog.jsx";
 import { PageHeader } from "../components/ui/PageHeader.jsx";
 import { useLunaData } from "../context/LunaDataContext.jsx";
@@ -33,9 +34,11 @@ export default function Settings() {
     switching,
     switchProfile,
     addGmailProfile,
+    activateSavedTelegramProfile,
     removeProfile,
   } = useProfiles();
-  const { enqueueTelegramCall, pushNotice } = useLunaData();
+  const { enqueueTelegramCall, loadTelegramEntities, refreshStats, pushNotice } =
+    useLunaData();
 
   const [autoCleanup, setAutoCleanup] = useState(false);
   const [retentionDays, setRetentionDays] = useState(90);
@@ -43,6 +46,8 @@ export default function Settings() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [addingGmail, setAddingGmail] = useState(false);
+  const [tgModalOpen, setTgModalOpen] = useState(false);
+  const [tgReconnectTarget, setTgReconnectTarget] = useState(null);
   const [confirmRemove, setConfirmRemove] = useState(null);
   const [triggerBusy, setTriggerBusy] = useState("");
   const [lastRefreshedAt, setLastRefreshedAt] = useState(null);
@@ -127,6 +132,27 @@ export default function Settings() {
       pushNotice(`Switched active ${platform} account.`, "info");
     } catch (err) {
       setError(err.message || "Failed to switch account.");
+    }
+  };
+
+  const handleTelegramAuthenticated = async (res) => {
+    if (res?.profile) {
+      await activateSavedTelegramProfile(res.profile);
+    }
+    if (res?.account_key) {
+      await Promise.all([
+        loadTelegramEntities({ accountKey: res.account_key, force: true }),
+        refreshStats({
+          platform: "telegram",
+          accountKey: res.account_key,
+          silent: true,
+        }),
+      ]);
+      await loadSettings();
+      pushNotice(
+        `Telegram account ${res.display_name || res.account_key} connected and syncing.`,
+        "info"
+      );
     }
   };
 
@@ -329,7 +355,18 @@ export default function Settings() {
                     Telegram accounts
                   </h3>
                 </div>
-                <span className="luna-badge luna-badge-muted">CLI Login</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTgReconnectTarget(null);
+                    setTgModalOpen(true);
+                  }}
+                  disabled={switching}
+                  className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Telegram account</span>
+                </button>
               </div>
 
               {telegramProfiles.length === 0 ? (
@@ -337,7 +374,7 @@ export default function Settings() {
                   className="neu-inset p-4 text-xs"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  No Telegram session connected yet.
+                  No Telegram accounts connected yet. Click Add Telegram account to sign in with your phone number.
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -386,6 +423,19 @@ export default function Settings() {
                           <button
                             type="button"
                             disabled={switching}
+                            aria-label={`Reconnect ${label}`}
+                            onClick={() => {
+                              setTgReconnectTarget(profile);
+                              setTgModalOpen(true);
+                            }}
+                            className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-secondary disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>Reconnect</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={switching}
                             aria-label={`Remove ${label}`}
                             onClick={() =>
                               setConfirmRemove({
@@ -409,18 +459,9 @@ export default function Settings() {
                 </div>
               )}
 
-              <div
-                className="neu-inset space-y-1.5 p-3 text-xs"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <div className="flex items-center gap-1.5 font-semibold">
-                  <Terminal className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                  <span>Add a Telegram account</span>
-                </div>
-                <pre className="font-mono-code overflow-x-auto text-[11px]">
-                  cd backend && python -m app.connectors.telegram_client
-                </pre>
-              </div>
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Telegram sign-in routes are restricted to localhost because LUNA has no user authentication layer.
+              </p>
             </section>
           </div>
 
@@ -579,10 +620,24 @@ export default function Settings() {
       <ConfirmDialog
         open={Boolean(confirmRemove)}
         title={`Remove ${confirmRemove?.label || "account"}?`}
-        message="This disconnects the saved token/session file from LUNA and removes this profile from the switcher."
+        message={
+          confirmRemove?.platform === "telegram"
+            ? "This logs out the Telegram session (when active), deletes the local session file, and removes this profile from LUNA."
+            : "This disconnects the saved token file from LUNA and removes this profile from the switcher."
+        }
         confirmLabel="Remove Account"
         onCancel={() => setConfirmRemove(null)}
         onConfirm={handleConfirmRemove}
+      />
+
+      <TelegramAuthModal
+        open={tgModalOpen}
+        reconnectProfile={tgReconnectTarget}
+        onClose={() => {
+          setTgModalOpen(false);
+          setTgReconnectTarget(null);
+        }}
+        onAuthenticated={handleTelegramAuthenticated}
       />
     </div>
   );

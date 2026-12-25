@@ -15,12 +15,11 @@ import {
   RefreshCw,
   Search,
   Square,
-  Terminal,
   User,
   Users,
   X,
 } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ActionSheet } from "../components/ui/ActionSheet.jsx";
 import { ConfirmDialog } from "../components/ui/ConfirmDialog.jsx";
 import { useOverlayEffects } from "../components/ui/OverlayModal.jsx";
@@ -407,17 +406,19 @@ export default function TelegramControl() {
     return (
       <div className="space-y-4">
         <PageHeader title="Chats" />
-        <section className="luna-card neu-card space-y-3 p-5">
+        <section className="luna-card neu-card flex flex-wrap items-center justify-between gap-3 p-5">
           <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4" style={{ color: "var(--accent)" }} />
-            <h3 className="text-sm font-bold">Telegram session required</h3>
+            <MessageSquare className="h-4 w-4" style={{ color: "var(--accent)" }} />
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+              No Telegram account connected. Sign in from Settings to sync your chats.
+            </span>
           </div>
-          <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Sign in once via terminal to create an isolated session before browsing chats:
-          </p>
-          <pre className="neu-inset font-mono-code overflow-x-auto p-3 text-xs">
-            cd backend && python -m app.connectors.telegram_client
-          </pre>
+          <Link
+            to="/settings"
+            className="luna-focus neu-button tap-target luna-btn luna-btn-primary"
+          >
+            Add Telegram in Settings
+          </Link>
         </section>
       </div>
     );

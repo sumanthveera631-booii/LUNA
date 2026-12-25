@@ -918,3 +918,351 @@ def test_part_b_telegram_uncapped_dialogs_overrides_and_person_guard(isolated_en
         assert leave_person.json()["succeeded"] == []
         assert len(leave_person.json()["failed"]) == 1
         assert clients_by_key["1002"].deleted_dialog_ids == []
+
+
+def test_telegram_web_auth_phone_code_2fa_resend_cancel_and_expiry(
+    isolated_env, monkeypatch, caplog
+):
+    from pathlib import Path
+    import tempfile
+    from telethon import errors as tg_errors
+
+    telegram_client._AUTH_FLOWS.clear()
+    telegram_client._AUTH_IP_HITS.clear()
+    telegram_client._LIVE_CLIENTS.clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        monkeypatch.setattr(profile_manager, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(profile_manager, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(telegram_client, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+
+        # 1. Missing API credentials returns crisp 503 error
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_ID", "")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_HASH", "")
+        with TestClient(app_main.app) as client:
+            missing_creds = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155550123"}
+            )
+            assert missing_creds.status_code == 503
+            assert missing_creds.json()["error"] == "missing_credentials"
+
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_ID", "123456")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_HASH", "fakehash")
+
+        created_clients = []
+
+        class FakeAuthTelethonClient:
+            def __init__(self, session_base: Path, *, require_2fa=False, account_id=2002):
+                self.session_base = Path(session_base)
+                self.session_file = Path(f"{self.session_base}.session")
+                self.require_2fa = require_2fa
+                self.account_id = account_id
+                self.connected = False
+                self.disconnected = False
+                self.hash_counter = 0
+                self.logged_out = False
+                created_clients.append(self)
+
+            def is_connected(self):
+                return self.connected and not self.disconnected
+
+            async def connect(self):
+                self.connected = True
+                self.session_file.parent.mkdir(parents=True, exist_ok=True)
+                self.session_file.write_text("partial-session-bytes", encoding="utf-8")
+
+            async def disconnect(self):
+                self.disconnected = True
+                self.connected = False
+
+            async def is_user_authorized(self):
+                return True
+
+            async def send_code_request(self, phone: str):
+                self.hash_counter += 1
+                return SimpleNamespace(phone_code_hash=f"hash-{self.hash_counter}")
+
+            async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
+                if password is not None:
+                    if password != "secret-2fa":
+                        raise tg_errors.PasswordHashInvalidError(request=None)
+                    return SimpleNamespace(id=self.account_id)
+                if code != "77889":
+                    raise tg_errors.PhoneCodeInvalidError(request=None)
+                if self.require_2fa:
+                    raise tg_errors.SessionPasswordNeededError(request=None)
+                return SimpleNamespace(id=self.account_id)
+
+            async def get_me(self):
+                return SimpleNamespace(
+                    id=self.account_id,
+                    first_name="Maya",
+                    last_name="Lin",
+                    username="mayalin",
+                )
+
+            async def log_out(self):
+                self.logged_out = True
+
+        live_sync_calls = []
+
+        async def fake_start_live(account_key: str, trigger_sync: bool = True):
+            live_sync_calls.append((account_key, trigger_sync))
+            return {"account_key": account_key, "live_connected": True, "sync_started": trigger_sync}
+
+        monkeypatch.setattr(telegram_client, "start_live_telegram_sync", fake_start_live)
+        monkeypatch.setattr(
+            telegram_client,
+            "_create_auth_client",
+            lambda base, api_id, api_hash: FakeAuthTelethonClient(base, require_2fa=True, account_id=2002),
+        )
+
+        caplog.clear()
+        with TestClient(app_main.app) as client:
+            # 2. Local-only enforcement rejects proxied requests
+            proxied = client.post(
+                "/api/telegram/auth/start",
+                json={"phone": "+14155550123"},
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+            assert proxied.status_code == 403
+
+            # 3. Invalid phone number returns clear 400
+            bad_phone = client.post(
+                "/api/telegram/auth/start", json={"phone": "4155550123"}
+            )
+            assert bad_phone.status_code == 400
+            assert bad_phone.json()["error"] == "invalid_phone"
+
+            # 4. Start valid flow -> CODE_SENT with masked phone
+            start_res = client.post(
+                "/api/telegram/auth/start", json={"phone": "+1 415 555 0123"}
+            )
+            assert start_res.status_code == 200
+            start_body = start_res.json()
+            flow_id = start_body["flow_id"]
+            assert start_body["step"] == "code"
+            assert start_body["masked_phone"] == "+1********23"
+            assert "415555" not in str(start_body)
+
+            # 5. Immediate resend respects cooldown (429 with retry_after)
+            early_resend = client.post(
+                "/api/telegram/auth/resend", json={"flow_id": flow_id}
+            )
+            assert early_resend.status_code == 429
+            assert early_resend.json()["retry_after"] >= 1
+
+            # Resend succeeds after cooldown elapses on same client/flow
+            telegram_client._AUTH_FLOWS[flow_id]["last_sent_at"] -= 35
+            ok_resend = client.post(
+                "/api/telegram/auth/resend", json={"flow_id": flow_id}
+            )
+            assert ok_resend.status_code == 200
+            assert created_clients[0].hash_counter == 2
+
+            # 6. Verify code triggers 2FA password step
+            code_res = client.post(
+                "/api/telegram/auth/verify-code",
+                json={"flow_id": flow_id, "code": "77889"},
+            )
+            assert code_res.status_code == 200
+            assert code_res.json()["step"] == "password"
+
+            # 7. Wrong 2FA password returns 400 without destroying flow
+            bad_pwd = client.post(
+                "/api/telegram/auth/verify-password",
+                json={"flow_id": flow_id, "password": "wrong-password"},
+            )
+            assert bad_pwd.status_code == 400
+            assert bad_pwd.json()["error"] == "invalid_password"
+
+            # 8. Correct 2FA password completes login, activates profile & starts live sync
+            ok_pwd = client.post(
+                "/api/telegram/auth/verify-password",
+                json={"flow_id": flow_id, "password": "secret-2fa"},
+            )
+            assert ok_pwd.status_code == 200
+            ok_body = ok_pwd.json()
+            assert ok_body["status"] == "CONNECTED"
+            assert ok_body["account_key"] == "2002"
+            assert ok_body["sync_started"] is True
+            assert live_sync_calls == [("2002", True)]
+            assert profile_manager.get_telegram_session_path("2002").exists()
+
+            # Verify no raw phone, code, or password appears in logs or audit_logs
+            joined_logs = " ".join(r.getMessage() for r in caplog.records)
+            assert "4155550123" not in joined_logs
+            assert "77889" not in joined_logs
+            assert "secret-2fa" not in joined_logs
+            audit_dump = str(isolated_env.tables["audit_logs"])
+            assert "4155550123" not in audit_dump
+            assert "77889" not in audit_dump
+            assert "secret-2fa" not in audit_dump
+
+            # 9. Cancel cleans up partial session file and disconnects client
+            cancel_start = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155559999"}
+            )
+            cancel_fid = cancel_start.json()["flow_id"]
+            cancel_temp = telegram_client._AUTH_FLOWS[cancel_fid]["temp_session_base"]
+            assert Path(f"{cancel_temp}.session").exists()
+            cancel_res = client.post(
+                "/api/telegram/auth/cancel", json={"flow_id": cancel_fid}
+            )
+            assert cancel_res.status_code == 200
+            assert not Path(f"{cancel_temp}.session").exists()
+            assert created_clients[1].disconnected is True
+
+            # 10. 5-minute TTL expiry disconnects client, deletes partial session & rejects verify (410)
+            exp_start = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155558888"}
+            )
+            exp_fid = exp_start.json()["flow_id"]
+            exp_temp = telegram_client._AUTH_FLOWS[exp_fid]["temp_session_base"]
+            telegram_client._AUTH_FLOWS[exp_fid]["expires_at"] -= 301
+            after_exp = client.post(
+                "/api/telegram/auth/verify-code",
+                json={"flow_id": exp_fid, "code": "77889"},
+            )
+            assert after_exp.status_code == 410
+            assert after_exp.json()["error"] == "flow_expired"
+            assert not Path(f"{exp_temp}.session").exists()
+            assert created_clients[2].disconnected is True
+
+
+def test_telegram_web_auth_errors_duplicate_prevention_and_logout_delete(
+    isolated_env, monkeypatch
+):
+    from pathlib import Path
+    import tempfile
+    from telethon import errors as tg_errors
+
+    telegram_client._AUTH_FLOWS.clear()
+    telegram_client._AUTH_IP_HITS.clear()
+    telegram_client._LIVE_CLIENTS.clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        monkeypatch.setattr(profile_manager, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(profile_manager, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "BACKEND_DIR", tmp_root)
+        monkeypatch.setattr(telegram_client, "TELEGRAM_PROFILES_DIR", tmp_root / "profiles" / "telegram")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_ID", "123456")
+        monkeypatch.setattr(telegram_client, "TELEGRAM_API_HASH", "fakehash")
+
+        # Seed existing working session for account 1001
+        existing_session = profile_manager.get_telegram_session_path("1001")
+        existing_session.write_text("VALID-WORKING-SESSION-1001", encoding="utf-8")
+
+        scenario = {"mode": "ok", "logged_out_calls": 0}
+
+        class FakeErrorClient:
+            def __init__(self, session_base: Path):
+                self.session_base = Path(session_base)
+                self.session_file = Path(f"{self.session_base}.session")
+
+            def is_connected(self):
+                return True
+
+            async def connect(self):
+                self.session_file.parent.mkdir(parents=True, exist_ok=True)
+                if not self.session_file.exists():
+                    self.session_file.write_text("NEW-OR-TEMP-SESSION", encoding="utf-8")
+
+            async def disconnect(self):
+                pass
+
+            async def is_user_authorized(self):
+                return True
+
+            async def send_code_request(self, phone: str):
+                if scenario["mode"] == "flood":
+                    err = tg_errors.FloodWaitError(request=None, capture=45)
+                    err.seconds = 45
+                    raise err
+                return SimpleNamespace(phone_code_hash="h-1001")
+
+            async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
+                if scenario["mode"] == "wrong_code":
+                    raise tg_errors.PhoneCodeInvalidError(request=None)
+                if scenario["mode"] == "expired_code":
+                    raise tg_errors.PhoneCodeExpiredError(request=None)
+                return SimpleNamespace(id=1001)
+
+            async def get_me(self):
+                return SimpleNamespace(
+                    id=1001, first_name="TG One Updated", last_name="", username="tg1"
+                )
+
+            async def log_out(self):
+                scenario["logged_out_calls"] += 1
+
+        async def fake_start_live(account_key: str, trigger_sync: bool = True):
+            return {"account_key": account_key, "live_connected": True, "sync_started": trigger_sync}
+
+        monkeypatch.setattr(telegram_client, "start_live_telegram_sync", fake_start_live)
+        monkeypatch.setattr(
+            telegram_client,
+            "_create_auth_client",
+            lambda base, api_id, api_hash: FakeErrorClient(base),
+        )
+
+        with TestClient(app_main.app) as client:
+            # 1. FloodWait shows wait seconds
+            scenario["mode"] = "flood"
+            flood_res = client.post(
+                "/api/telegram/auth/start", json={"phone": "+14155550101"}
+            )
+            assert flood_res.status_code == 429
+            assert flood_res.json()["error"] == "flood_wait"
+            assert flood_res.json()["retry_after"] == 45
+            assert "45 seconds" in flood_res.json()["detail"]
+
+            # 2. Wrong code & attempt rate limit never damage existing working session for 1001
+            scenario["mode"] = "wrong_code"
+            s1 = client.post("/api/telegram/auth/start", json={"phone": "+14155550101"})
+            fid1 = s1.json()["flow_id"]
+            wrong = client.post(
+                "/api/telegram/auth/verify-code", json={"flow_id": fid1, "code": "00000"}
+            )
+            assert wrong.status_code == 400
+            assert wrong.json()["error"] == "invalid_code"
+            assert existing_session.read_text(encoding="utf-8") == "VALID-WORKING-SESSION-1001"
+
+            # Expired code returns clear message & cleans up flow
+            scenario["mode"] = "expired_code"
+            exp = client.post(
+                "/api/telegram/auth/verify-code", json={"flow_id": fid1, "code": "11111"}
+            )
+            assert exp.status_code == 400
+            assert exp.json()["error"] == "code_expired"
+            assert fid1 not in telegram_client._AUTH_FLOWS
+            assert existing_session.read_text(encoding="utf-8") == "VALID-WORKING-SESSION-1001"
+
+            # 3. Successful re-sign-in for 1001 updates existing profile instead of duplicating
+            scenario["mode"] = "ok"
+            s2 = client.post(
+                "/api/telegram/auth/start",
+                json={"phone": "+14155550101", "reconnect_account_key": "1001"},
+            )
+            fid2 = s2.json()["flow_id"]
+            v2 = client.post(
+                "/api/telegram/auth/verify-code", json={"flow_id": fid2, "code": "99999"}
+            )
+            assert v2.status_code == 200
+            tg_rows = [
+                p
+                for p in isolated_env.tables["luna_profiles"]
+                if p["platform"] == "telegram" and p["account_key"] == "1001"
+            ]
+            assert len(tg_rows) == 1
+            assert tg_rows[0]["display_name"] == "TG One Updated"
+            assert tg_rows[0]["is_active"] is True
+
+            # 4. Removal attempts log_out() and deletes local .session file
+            del_res = client.delete("/api/profiles/telegram/1001")
+            assert del_res.status_code == 200
+            assert scenario["logged_out_calls"] == 1
+            assert not existing_session.exists()

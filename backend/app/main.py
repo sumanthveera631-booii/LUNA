@@ -28,12 +28,22 @@ from app.connectors.profile_manager import (
     set_active_profile,
 )
 from app.connectors.telegram_client import (
+    TelegramAuthError,
+    TelegramSessionExpiredError,
     bulk_leave_telegram_dialogs,
+    cancel_telegram_auth,
+    check_auth_rate_limit,
     execute_approval_decision,
     list_telegram_entities,
+    remove_and_logout_telegram_profile,
+    resend_telegram_auth_code,
+    start_telegram_auth,
+    stop_all_live_telegram_clients,
     sync_telegram_dialogs,
     triage_telegram_dialogs,
     update_telegram_dialog_suggestion,
+    verify_telegram_auth_code,
+    verify_telegram_auth_password,
 )
 from app.db.schema_guard import (
     MIGRATION_FILE,
@@ -61,10 +71,26 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await stop_all_live_telegram_clients()
         stop_scheduler()
 
 
 app = FastAPI(title="LUNA API", version="0.6.0", lifespan=lifespan)
+
+
+@app.exception_handler(TelegramAuthError)
+async def telegram_auth_error_handler(request: Request, exc: TelegramAuthError):
+    """Return structured, secret-free error details for Telegram sign-in steps."""
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+    return JSONResponse(
+        status_code=exc.status_code,
+        headers=headers,
+        content={
+            "detail": exc.message,
+            "error": exc.error_code,
+            "retry_after": exc.retry_after,
+        },
+    )
 
 
 @app.exception_handler(SchemaIncompleteError)
@@ -82,15 +108,40 @@ async def schema_incomplete_handler(request: Request, exc: SchemaIncompleteError
 
 
 def _raise_endpoint_error(exc: Exception) -> None:
-    if isinstance(exc, SchemaIncompleteError):
+    if isinstance(exc, (SchemaIncompleteError, TelegramAuthError, HTTPException)):
         raise exc
     if is_missing_schema_exception(exc):
         raise SchemaIncompleteError([], str(exc)) from exc
+    if isinstance(exc, TelegramSessionExpiredError):
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     if isinstance(exc, LookupError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, ValueError):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
+
+
+def _require_local_request(request: Request) -> str:
+    """Block non-local requests to Telegram sign-in/logout routes (no user auth exists)."""
+    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+        raise HTTPException(
+            status_code=403,
+            detail="Telegram sign-in routes are local-only and reject proxied requests.",
+        )
+    client_host = (request.client.host if request.client else "") or ""
+    hostname = (request.url.hostname or "").lower()
+    if client_host not in _LOCAL_HOSTS or hostname not in _LOCAL_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Telegram sign-in routes are local-only because LUNA has no user authentication. "
+                "Open LUNA on localhost or 127.0.0.1."
+            ),
+        )
+    return client_host
 
 app.add_middleware(
     CORSMiddleware,
@@ -161,6 +212,25 @@ class TelegramSuggestionRequest(BaseModel):
     reason: str | None = None
 
 
+class TelegramAuthStartRequest(BaseModel):
+    phone: str
+    reconnect_account_key: str | None = None
+
+
+class TelegramAuthFlowRequest(BaseModel):
+    flow_id: str
+
+
+class TelegramAuthCodeRequest(BaseModel):
+    flow_id: str
+    code: str
+
+
+class TelegramAuthPasswordRequest(BaseModel):
+    flow_id: str
+    password: str
+
+
 @app.get("/health")
 def health_check():
     """Return service health, database connectivity, and schema readiness status."""
@@ -219,13 +289,85 @@ async def profiles_gmail_add():
 
 
 @app.delete("/api/profiles/{platform}/{account_key:path}")
-def profiles_delete(
-    platform: Literal["gmail", "telegram"], account_key: str
+async def profiles_delete(
+    platform: Literal["gmail", "telegram"], account_key: str, request: Request
 ):
-    """Delete a saved Gmail or Telegram profile and its local credential file."""
+    """Delete a saved profile, logging out Telegram sessions safely before removing local files."""
     require_schema("luna_profiles", "luna_settings", "audit_logs")
     try:
+        if platform == "telegram":
+            _require_local_request(request)
+            return await remove_and_logout_telegram_profile(account_key)
         return delete_profile(platform, account_key)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/start")
+async def telegram_auth_start(
+    payload: TelegramAuthStartRequest, request: Request
+):
+    """Local-only: start an in-app Telegram sign-in flow and request a login code."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
+    try:
+        return await start_telegram_auth(
+            payload.phone, reconnect_account_key=payload.reconnect_account_key
+        )
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/resend")
+async def telegram_auth_resend(
+    payload: TelegramAuthFlowRequest, request: Request
+):
+    """Local-only: resend the Telegram login code for an active flow."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    try:
+        return await resend_telegram_auth_code(payload.flow_id)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/verify-code")
+async def telegram_auth_verify_code(
+    payload: TelegramAuthCodeRequest, request: Request
+):
+    """Local-only: verify login code; returns PASSWORD_REQUIRED if 2FA is enabled."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
+    try:
+        return await verify_telegram_auth_code(payload.flow_id, payload.code)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/verify-password")
+async def telegram_auth_verify_password(
+    payload: TelegramAuthPasswordRequest, request: Request
+):
+    """Local-only: verify Telegram two-step verification password for an active flow."""
+    client_host = _require_local_request(request)
+    check_auth_rate_limit(client_host)
+    require_schema("luna_profiles", "luna_settings", "audit_logs")
+    try:
+        return await verify_telegram_auth_password(payload.flow_id, payload.password)
+    except Exception as exc:
+        _raise_endpoint_error(exc)
+
+
+@app.post("/api/telegram/auth/cancel")
+async def telegram_auth_cancel(
+    payload: TelegramAuthFlowRequest, request: Request
+):
+    """Local-only: cancel an unfinished Telegram sign-in flow and delete temp files."""
+    _require_local_request(request)
+    try:
+        return await cancel_telegram_auth(payload.flow_id)
     except Exception as exc:
         _raise_endpoint_error(exc)
 
