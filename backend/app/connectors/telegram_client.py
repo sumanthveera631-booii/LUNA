@@ -13,8 +13,9 @@ from app.connectors.profile_manager import (
     get_active_profile,
     get_telegram_session_path,
     register_profile,
+    resolve_profile,
 )
-from app.db.supabase_client import supabase
+from app.db.supabase_client import get_existing_external_ids, supabase
 
 LEGACY_SESSION_FILE = BACKEND_DIR / "luna_telegram.session"
 
@@ -40,23 +41,24 @@ def _parse_api_credentials() -> tuple[int, str]:
 
 
 def _resolve_session_file(account_key: str | None = None) -> tuple[dict | None, Path]:
-    profile = None
-    if account_key:
-        db = _require_supabase()
-        res = (
-            db.table("luna_profiles")
-            .select("*")
-            .eq("platform", "telegram")
-            .eq("account_key", account_key)
-            .limit(1)
-            .execute()
-        )
-        profile = res.data[0] if res.data else None
-    else:
-        profile = get_active_profile("telegram")
+    if account_key is not None:
+        profile = resolve_profile("telegram", account_key)
+        token_ref = profile.get("token_ref") if profile else None
+        if not token_ref:
+            raise RuntimeError(
+                f"Telegram session path missing for profile '{account_key}'."
+            )
+        path = Path(token_ref)
+        return profile, path if path.is_absolute() else BACKEND_DIR / path
 
-    if profile and profile.get("token_ref"):
-        path = Path(profile["token_ref"])
+    profile = get_active_profile("telegram")
+    if profile is not None:
+        token_ref = profile.get("token_ref")
+        if not token_ref:
+            raise RuntimeError(
+                f"Telegram session path missing for active profile '{profile.get('account_key')}'."
+            )
+        path = Path(token_ref)
         return profile, path if path.is_absolute() else BACKEND_DIR / path
 
     return None, LEGACY_SESSION_FILE
@@ -94,6 +96,12 @@ async def get_telegram_client(
 
     me = await client.get_me()
     resolved_key = str(me.id)
+    if profile is not None and resolved_key != str(profile.get("account_key")):
+        await client.disconnect()
+        raise RuntimeError(
+            f"Telegram session belongs to account {resolved_key}, expected {profile.get('account_key')}."
+        )
+
     display_name = (
         f"{me.first_name or ''} {me.last_name or ''}".strip()
         or me.username
@@ -341,17 +349,24 @@ def _finalize_approval_item(
     return updated.data[0] if updated.data else {"id": approval_id, "status": status}
 
 
-async def triage_telegram_dialogs(limit: int = 15) -> dict:
-    """Classify unread Telegram dialogs for the active Telegram profile."""
+def _get_existing_tg_ids(external_ids: list[str], account_key: str) -> set[str]:
+    db = _require_supabase()
+    return get_existing_external_ids(db, "telegram", external_ids, account_key)
+
+
+async def triage_telegram_dialogs(
+    limit: int = 15, account_key: str | None = None
+) -> dict:
+    """Classify unread Telegram dialogs for the requested or active Telegram profile."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100.")
 
     _require_supabase()
-    client, account_key = await get_telegram_client()
+    client, resolved_key = await get_telegram_client(account_key=account_key)
     retention_days = await asyncio.to_thread(_get_retention_days)
 
     counts = {
-        "account_key": account_key,
+        "account_key": resolved_key,
         "processed": 0,
         "queued_for_approval": 0,
         "important": 0,
@@ -360,15 +375,21 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
 
     try:
         dialogs = await client.get_dialogs(limit=limit)
-
+        unread_items = []
         for dialog in dialogs:
             if not dialog.unread_count:
                 continue
-
             last_msg_id = dialog.message.id if dialog.message else 0
-            external_id = f"tg_{dialog.id}_{last_msg_id}"
+            unread_items.append((dialog, f"tg_{dialog.id}_{last_msg_id}"))
 
-            if await asyncio.to_thread(_tg_message_exists, external_id, account_key):
+        existing_ids = await asyncio.to_thread(
+            _get_existing_tg_ids,
+            [ext_id for _, ext_id in unread_items],
+            resolved_key,
+        )
+
+        for dialog, external_id in unread_items:
+            if external_id in existing_ids:
                 counts["skipped"] += 1
                 continue
 
@@ -416,11 +437,12 @@ async def triage_telegram_dialogs(limit: int = 15) -> dict:
                 _persist_telegram_triage,
                 normalized,
                 decision,
-                account_key,
+                resolved_key,
                 str(dialog.id),
                 is_group,
                 retention_days,
             )
+            existing_ids.add(external_id)
             if queued:
                 counts["queued_for_approval"] += 1
             if is_important:
@@ -662,12 +684,14 @@ def classify_telegram_entity(
     }
 
 
-async def list_telegram_entities(limit: int = 150) -> dict:
+async def list_telegram_entities(
+    limit: int = 150, account_key: str | None = None
+) -> dict:
     """List Telegram dialogs with smart categories and unnecessary flags."""
     if not 1 <= limit <= 300:
         raise ValueError("limit must be between 1 and 300.")
 
-    client, account_key = await get_telegram_client()
+    client, resolved_key = await get_telegram_client(account_key=account_key)
     smart_counts = {cat: 0 for cat in SMART_CATEGORIES}
     entities = []
 
@@ -719,20 +743,25 @@ async def list_telegram_entities(limit: int = 150) -> dict:
         await client.disconnect()
 
     return {
-        "account_key": account_key,
+        "account_key": resolved_key,
         "entities": entities,
         "smart_counts": smart_counts,
         "total": len(entities),
     }
 
 
-async def bulk_leave_telegram_dialogs(dialog_ids: list[int]) -> dict:
+async def bulk_leave_telegram_dialogs(
+    dialog_ids: list[int], account_key: str | None = None
+) -> dict:
     """Leave/delete multiple Telegram dialogs with 0.35s rate-limit pacing."""
+    if account_key is not None:
+        await asyncio.to_thread(resolve_profile, "telegram", account_key)
+
     unique_ids = list(dict.fromkeys(int(did) for did in dialog_ids))
     if not unique_ids:
         return {"succeeded": [], "failed": [], "total": 0}
 
-    client, account_key = await get_telegram_client()
+    client, resolved_key = await get_telegram_client(account_key=account_key)
     succeeded = []
     failed = []
 
@@ -753,7 +782,7 @@ async def bulk_leave_telegram_dialogs(dialog_ids: list[int]) -> dict:
         "TG_BULK_LEAVE",
         f"Left {len(succeeded)}/{len(unique_ids)} Telegram dialogs",
         "User executed multi-select bulk leave from Telegram Control.",
-        account_key,
+        resolved_key,
         None,
         None,
         False,

@@ -1,166 +1,485 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Bot,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  ExternalLink,
   LogOut,
+  MessageSquare,
+  MoreHorizontal,
+  Play,
   RefreshCw,
   Search,
   Square,
+  Terminal,
   Users,
   X,
 } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { ActionSheet } from "../components/ui/ActionSheet.jsx";
+import { ConfirmDialog } from "../components/ui/ConfirmDialog.jsx";
+import { useOverlayEffects } from "../components/ui/OverlayModal.jsx";
+import { PageHeader } from "../components/ui/PageHeader.jsx";
+import { useLunaData } from "../context/LunaDataContext.jsx";
 import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
+import {
+  SMART_GROUPS,
+  formatShortDate,
+  getCategoryMeta,
+  getSmartGroupMeta,
+  getTelegramEntityUrl,
+} from "../lib/categories.js";
+import { supabase } from "../lib/supabase.js";
+import { copyToClipboard, useListKeyboard } from "../lib/useListKeyboard.js";
 
-const SMART_FILTERS = [
-  { key: "ALL", label: "All" },
-  { key: "MOVIES_MEDIA", label: "Movies & Media" },
-  { key: "BOTS", label: "Bots" },
-  { key: "SHOPPING_DEALS", label: "Shopping Deals" },
-  { key: "FACTS_LEARNING", label: "Facts & Learning" },
-  { key: "TRADING_SPAM", label: "Trading / Spam" },
-  { key: "AUTO_ADDED_UNNECESSARY", label: "Auto-Added / Unnecessary" },
-  { key: "PERSONAL_OTHER", label: "Contacts / Other" },
-];
-
-const SMART_LABELS = Object.fromEntries(
-  SMART_FILTERS.map((f) => [f.key, f.label])
-);
+const PAGE_SIZE = 50;
 
 export default function TelegramControl() {
-  const { activeTelegram } = useProfiles();
-  const [entities, setEntities] = useState([]);
-  const [smartCounts, setSmartCounts] = useState({});
-  const [filter, setFilter] = useState("ALL");
-  const [search, setSearch] = useState("");
-  const [selectedIds, setSelectedIds] = useState([]);
-  const [confirmBulk, setConfirmBulk] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [leaving, setLeaving] = useState(false);
-  const [feedback, setFeedback] = useState("");
-  const [error, setError] = useState("");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const groupParam = searchParams.get("group") || "ALL";
+  const tabParam = searchParams.get("tab") === "messages" ? "messages" : "entities";
 
-  const fetchEntities = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    setConfirmBulk(false);
-    try {
-      const res = await apiRequest("/api/telegram/entities?limit=150");
-      setEntities(res.entities || []);
-      setSmartCounts(res.smart_counts || {});
-      setSelectedIds([]);
-    } catch (err) {
-      setError(err.message || "Failed to load Telegram entities.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const { activeTelegram } = useProfiles();
+  const accountKey = activeTelegram?.account_key || null;
+  const {
+    currentScope,
+    loadTelegramEntities,
+    enqueueTelegramCall,
+    scheduleUndoAction,
+    updateTelegramEntitiesLocal,
+    refreshStats,
+    setBulkBarVisible,
+    pushNotice,
+  } = useLunaData();
+
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(0);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [confirmLeaveTarget, setConfirmLeaveTarget] = useState(null);
+  const [detailItem, setDetailItem] = useState(null);
+  const [actionSheetItem, setActionSheetItem] = useState(null);
+
+  // Triaged Telegram messages tab state (from Supabase messages)
+  const [tgMessages, setTgMessages] = useState([]);
+  const [tgMsgTotal, setTgMsgTotal] = useState(0);
+  const [tgMsgPage, setTgMsgPage] = useState(0);
+  const [tgMsgLoading, setTgMsgLoading] = useState(false);
+  const [tgMsgError, setTgMsgError] = useState("");
+  const [triaging, setTriaging] = useState(false);
+
+  const detailRef = useRef(null);
+  useOverlayEffects({
+    open: Boolean(detailItem),
+    onClose: () => setDetailItem(null),
+    containerRef: detailRef,
+  });
+
+  const tgEntitiesData = currentScope.telegramEntities;
+  const entities = tgEntitiesData?.entities || [];
+  const smartCounts = tgEntitiesData?.smart_counts || {};
+  const tgLoading = currentScope.telegramLoading;
+  const tgError = currentScope.telegramError;
 
   useEffect(() => {
-    fetchEntities();
-  }, [fetchEntities, activeTelegram?.account_key]);
+    setPage(0);
+    setSelectedIds([]);
+  }, [accountKey, groupParam, search]);
 
-  const filtered = useMemo(() => {
+  useEffect(() => {
+    setBulkBarVisible(
+      tabParam === "entities" && selectMode && selectedIds.length > 0
+    );
+    return () => setBulkBarVisible(false);
+  }, [tabParam, selectMode, selectedIds.length, setBulkBarVisible]);
+
+  const fetchTriagedMessages = useCallback(async () => {
+    if (!supabase || !accountKey) {
+      setTgMessages([]);
+      setTgMsgTotal(0);
+      return;
+    }
+    setTgMsgLoading(true);
+    setTgMsgError("");
+    const from = tgMsgPage * PAGE_SIZE;
+    const to = from + PAGE_SIZE - 1;
+
+    let query = supabase
+      .from("messages")
+      .select("*", { count: "exact" })
+      .eq("platform", "telegram")
+      .eq("account_key", accountKey);
+
+    if (search.trim()) {
+      const clean = search.trim().replace(/[,()%]/g, " ").trim();
+      if (clean) {
+        query = query.or(
+          `title.ilike.%${clean}%,sender_name.ilike.%${clean}%,ai_summary.ilike.%${clean}%`
+        );
+      }
+    }
+
+    const { data, error: qErr, count } = await query
+      .order("received_at", { ascending: false })
+      .range(from, to);
+
+    if (qErr) setTgMsgError(qErr.message);
+    else {
+      setTgMessages(data || []);
+      setTgMsgTotal(count ?? 0);
+    }
+    setTgMsgLoading(false);
+  }, [accountKey, search, tgMsgPage]);
+
+  useEffect(() => {
+    if (tabParam === "messages") {
+      fetchTriagedMessages();
+    }
+  }, [tabParam, fetchTriagedMessages]);
+
+  const setGroup = (key) => {
+    const next = new URLSearchParams(searchParams);
+    next.delete("tab");
+    if (!key || key === "ALL") next.delete("group");
+    else next.set("group", key);
+    setSearchParams(next);
+  };
+
+  const setTab = (tab) => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === "messages") next.set("tab", "messages");
+    else next.delete("tab");
+    setSearchParams(next);
+  };
+
+  const filteredEntities = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entities.filter((item) => {
-      if (filter !== "ALL" && item.smart_category !== filter) return false;
+      if (groupParam !== "ALL" && item.smart_category !== groupParam) return false;
       if (!q) return true;
       return [item.name, item.username, item.last_message, item.entity_type]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
-  }, [entities, filter, search]);
+  }, [entities, groupParam, search]);
 
-  const toggleSelect = (id) => {
-    setConfirmBulk(false);
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
-  };
+  const pagedEntities = useMemo(() => {
+    const start = page * PAGE_SIZE;
+    return filteredEntities.slice(start, start + PAGE_SIZE);
+  }, [filteredEntities, page]);
 
-  const selectAllUnnecessary = () => {
-    setConfirmBulk(false);
-    const unnecessaryIds = entities
-      .filter((e) => e.is_unnecessary)
-      .map((e) => e.id);
+  const activeList = tabParam === "entities" ? pagedEntities : tgMessages;
+  const { focusedIndex, setFocusedIndex } = useListKeyboard({
+    items: activeList,
+    enabled: !detailItem && !actionSheetItem && !confirmLeaveTarget,
+    onOpen: (item) => setDetailItem({ type: tabParam, item }),
+  });
+
+  const unnecessaryIds = useMemo(
+    () => entities.filter((e) => e.is_unnecessary).map((e) => e.id),
+    [entities]
+  );
+
+  const handleSelectAllUnnecessary = () => {
+    setTab("entities");
+    setSelectMode(true);
     setSelectedIds(unnecessaryIds);
   };
 
-  const executeBulkLeave = async (idsToLeave) => {
-    if (!idsToLeave.length) return;
-    setLeaving(true);
-    setError("");
-    setFeedback("");
+  const handleRefreshDialogs = async () => {
+    if (!accountKey) return;
+    await loadTelegramEntities({ accountKey, force: true });
+    await refreshStats({ platform: "telegram", accountKey, silent: true });
+  };
+
+  const handleTriageUnread = async () => {
+    if (!accountKey) return;
+    setTriaging(true);
+    setTgMsgError("");
     try {
-      const res = await apiRequest("/api/telegram/bulk-leave", {
-        method: "POST",
-        body: JSON.stringify({ dialog_ids: idsToLeave }),
-      });
-      setFeedback(
-        `Left ${res.succeeded?.length ?? 0}/${res.total ?? 0} dialogs.${
-          res.failed?.length ? ` Failed: ${res.failed.length}` : ""
-        }`
+      await enqueueTelegramCall(() =>
+        apiRequest(
+          `/api/triage/telegram?limit=15&account_key=${encodeURIComponent(accountKey)}`,
+          { method: "POST" }
+        )
       );
-      await fetchEntities();
+      await Promise.all([
+        fetchTriagedMessages(),
+        refreshStats({ platform: "telegram", accountKey, silent: true }),
+      ]);
+      pushNotice("Telegram unread triage completed.", "info");
     } catch (err) {
-      setError(err.message || "Bulk leave failed.");
+      setTgMsgError(err.message || "Telegram triage failed.");
     } finally {
-      setLeaving(false);
-      setConfirmBulk(false);
+      setTriaging(false);
     }
   };
 
-  const unnecessaryCount = entities.filter((e) => e.is_unnecessary).length;
+  const scheduleLeaveAfterConfirm = () => {
+    if (!confirmLeaveTarget || !accountKey) return;
+    const idsToLeave = confirmLeaveTarget.ids;
+    const removedSnapshot = entities.filter((e) => idsToLeave.includes(e.id));
+    const targetAccountKey = accountKey;
+    const labelText =
+      idsToLeave.length === 1
+        ? `Leave "${removedSnapshot[0]?.name || idsToLeave[0]}"`
+        : `Leave ${idsToLeave.length} Telegram groups`;
+
+    setConfirmLeaveTarget(null);
+
+    scheduleUndoAction({
+      label: labelText,
+      scopeKey: `telegram:${targetAccountKey}`,
+      onOptimistic: () => {
+        updateTelegramEntitiesLocal(targetAccountKey, (prev) =>
+          prev.filter((item) => !idsToLeave.includes(item.id))
+        );
+        setSelectedIds((prev) => prev.filter((id) => !idsToLeave.includes(id)));
+        setDetailItem((prev) =>
+          prev?.type === "entities" && idsToLeave.includes(prev.item.id)
+            ? null
+            : prev
+        );
+      },
+      onRollback: () => {
+        updateTelegramEntitiesLocal(targetAccountKey, (prev) => {
+          const existingIds = new Set(prev.map((x) => x.id));
+          const restored = removedSnapshot.filter((x) => !existingIds.has(x.id));
+          return [...restored, ...prev];
+        });
+      },
+      execute: async () => {
+        const res = await enqueueTelegramCall(() =>
+          apiRequest("/api/telegram/bulk-leave", {
+            method: "POST",
+            body: JSON.stringify({
+              dialog_ids: idsToLeave,
+              account_key: targetAccountKey,
+            }),
+          })
+        );
+
+        const failedEntries = res?.failed || [];
+        if (failedEntries.length > 0) {
+          const failedSet = new Set(failedEntries.map((f) => Number(f.dialog_id)));
+          const failedRows = removedSnapshot.filter((r) => failedSet.has(r.id));
+          updateTelegramEntitiesLocal(targetAccountKey, (prev) => {
+            const existingIds = new Set(prev.map((x) => x.id));
+            return [
+              ...failedRows.filter((r) => !existingIds.has(r.id)),
+              ...prev,
+            ];
+          });
+          const failedNames = failedRows.map((r) => r.name).join(", ");
+          pushNotice(
+            `Failed to leave ${failedEntries.length} dialog(s): ${failedNames || "see logs"}`,
+            "error"
+          );
+        } else {
+          pushNotice(
+            `Left ${res?.succeeded?.length ?? idsToLeave.length} Telegram dialog(s).`,
+            "info"
+          );
+        }
+        await refreshStats({
+          platform: "telegram",
+          accountKey: targetAccountKey,
+          silent: true,
+        });
+      },
+    });
+  };
+
+  const buildEntityActions = (item) => {
+    const openUrl = getTelegramEntityUrl(item.username);
+    const canLeave = item.entity_type !== "private";
+    const actions = [];
+
+    if (openUrl) {
+      actions.push({
+        key: "open",
+        label: "Open in Telegram",
+        icon: ExternalLink,
+        href: openUrl,
+        accent: true,
+      });
+    }
+    if (canLeave) {
+      actions.push({
+        key: "leave",
+        label: "Leave",
+        icon: LogOut,
+        onClick: () =>
+          setConfirmLeaveTarget({
+            ids: [item.id],
+            title: `Leave "${item.name}"?`,
+            message:
+              "Leaving deletes this Telegram chat/channel from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+          }),
+      });
+    }
+    actions.push({
+      key: "copy",
+      label: "Copy dialog ID",
+      icon: Copy,
+      onClick: () => copyToClipboard(item.id, pushNotice),
+    });
+    return actions;
+  };
+
+  if (!accountKey) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Control Center" />
+        <section className="luna-card neu-card space-y-3 p-5">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4" style={{ color: "var(--accent)" }} />
+            <h3 className="text-sm font-bold">Telegram session required</h3>
+          </div>
+          <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            No Telegram profile is active. Sign in once via terminal to create an isolated session before browsing dialogs:
+          </p>
+          <pre className="neu-inset font-mono-code overflow-x-auto p-3 text-xs">
+            cd backend && python -m app.connectors.telegram_client
+          </pre>
+        </section>
+      </div>
+    );
+  }
+
+  const entityTotalPages = Math.max(
+    1,
+    Math.ceil(filteredEntities.length / PAGE_SIZE)
+  );
+  const msgTotalPages = Math.max(1, Math.ceil(tgMsgTotal / PAGE_SIZE));
 
   return (
-    <div className="space-y-5 pb-24">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Telegram Control
-          </h2>
-          {activeTelegram && (
-            <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
-              {activeTelegram.display_name || activeTelegram.account_key}
-            </span>
-          )}
-        </div>
+    <div className="space-y-4 pb-20">
+      <PageHeader
+        title={
+          tabParam === "messages"
+            ? "Triaged Messages"
+            : groupParam === "ALL"
+              ? "Control Center"
+              : getSmartGroupMeta(groupParam).label
+        }
+        lastRefreshedAt={tgEntitiesData?.fetchedAt || currentScope.lastRefreshedAt}
+        secondaryAction={
+          tabParam === "entities"
+            ? {
+                label: "Refresh Dialogs",
+                onClick: handleRefreshDialogs,
+                disabled: tgLoading,
+                spinning: tgLoading,
+              }
+            : {
+                label: "Reload",
+                onClick: fetchTriagedMessages,
+                disabled: tgMsgLoading,
+                spinning: tgMsgLoading,
+              }
+        }
+        primaryAction={
+          tabParam === "entities"
+            ? unnecessaryIds.length > 0
+              ? {
+                  label: `Select Unnecessary (${unnecessaryIds.length})`,
+                  icon: <CheckSquare className="h-3.5 w-3.5" />,
+                  onClick: handleSelectAllUnnecessary,
+                }
+              : {
+                  label: tgLoading ? "Refreshing..." : "Refresh Dialogs",
+                  icon: (
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${tgLoading ? "animate-spin" : ""}`}
+                    />
+                  ),
+                  onClick: handleRefreshDialogs,
+                  disabled: tgLoading,
+                }
+            : {
+                label: triaging ? "Triaging..." : "Triage Unread",
+                icon: <Play className="h-3.5 w-3.5" />,
+                onClick: handleTriageUnread,
+                disabled: triaging,
+              }
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {unnecessaryCount > 0 && (
+      {/* Entities / Triaged Messages Tabs & Filters */}
+      <div className="luna-card neu-card space-y-3 p-3.5 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="neu-inset inline-flex gap-1 p-1">
             <button
               type="button"
-              onClick={selectAllUnnecessary}
-              className="luna-focus neu-button inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium"
+              onClick={() => setTab("entities")}
+              className="luna-focus tap-target-sm-md rounded-lg px-3 py-1.5 text-xs font-semibold"
               style={{
-                backgroundColor: "var(--surface-secondary)",
-                color: "var(--accent)",
+                backgroundColor:
+                  tabParam === "entities" ? "var(--primary)" : "transparent",
+                color:
+                  tabParam === "entities"
+                    ? "#FFFFFF"
+                    : "var(--text-secondary)",
+              }}
+            >
+              Dialogs & Bots{" "}
+              <span className="luna-count ml-1 opacity-80">
+                {tgEntitiesData
+                  ? tgEntitiesData.hasMoreCap
+                    ? "300+"
+                    : tgEntitiesData.total
+                  : "—"}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("messages")}
+              className="luna-focus tap-target-sm-md rounded-lg px-3 py-1.5 text-xs font-semibold"
+              style={{
+                backgroundColor:
+                  tabParam === "messages" ? "var(--primary)" : "transparent",
+                color:
+                  tabParam === "messages"
+                    ? "#FFFFFF"
+                    : "var(--text-secondary)",
+              }}
+            >
+              Messages{" "}
+              <span className="luna-count ml-1 opacity-80">
+                {currentScope.stats?.total_messages ?? "—"}
+              </span>
+            </button>
+          </div>
+
+          {tabParam === "entities" && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectMode((prev) => {
+                  if (prev) setSelectedIds([]);
+                  return !prev;
+                });
+              }}
+              aria-pressed={selectMode}
+              className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+              style={{
+                backgroundColor: selectMode
+                  ? "var(--primary)"
+                  : "var(--surface-secondary)",
+                color: selectMode ? "#FFFFFF" : "var(--text-primary)",
               }}
             >
               <CheckSquare className="h-3.5 w-3.5" />
-              <span>Select All Unnecessary ({unnecessaryCount})</span>
+              <span>{selectMode ? "Done" : "Select"}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={fetchEntities}
-            disabled={loading}
-            className="luna-focus neu-button inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>Sync</span>
-          </button>
         </div>
-      </div>
 
-      {/* Filters & Search */}
-      <div className="luna-card neu-card space-y-3 rounded-xl p-4">
         <div className="relative">
           <Search
             className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
@@ -170,101 +489,126 @@ export default function TelegramControl() {
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search groups, channels, bots, or contacts..."
-            className="luna-focus neu-inset w-full rounded-lg py-2 pr-3 pl-9 text-sm placeholder:text-[var(--text-muted)]"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-primary)",
-            }}
+            placeholder={
+              tabParam === "entities"
+                ? "Search groups, channels, bots, or contacts..."
+                : "Search triaged Telegram messages..."
+            }
+            className="luna-focus neu-inset tap-target w-full py-2 pr-3 pl-9 text-base md:min-h-[38px] md:text-sm"
+            style={{ backgroundColor: "var(--surface)" }}
           />
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
-          {SMART_FILTERS.map((cat) => {
-            const active = filter === cat.key;
-            const count =
-              cat.key === "ALL" ? entities.length : smartCounts[cat.key] ?? 0;
-            return (
-              <button
-                key={cat.key}
-                type="button"
-                onClick={() => setFilter(cat.key)}
-                className="luna-focus neu-button rounded-full px-3 py-1 text-xs font-medium transition-colors"
-                style={{
-                  backgroundColor: active
+        {tabParam === "entities" && (
+          <div className="chip-scroll">
+            <button
+              type="button"
+              onClick={() => setGroup("ALL")}
+              className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+              style={{
+                backgroundColor:
+                  groupParam === "ALL"
                     ? "var(--primary)"
                     : "var(--surface-secondary)",
-                  color: active ? "#FFFFFF" : "var(--text-secondary)",
-                }}
-              >
-                {cat.label} ({count})
-              </button>
-            );
-          })}
-        </div>
+                color:
+                  groupParam === "ALL" ? "#FFFFFF" : "var(--text-secondary)",
+              }}
+            >
+              All{" "}
+              <span className="luna-count ml-1 opacity-80">
+                {tgEntitiesData
+                  ? tgEntitiesData.hasMoreCap
+                    ? "300+"
+                    : entities.length
+                  : "—"}
+              </span>
+            </button>
+
+            {SMART_GROUPS.map((grp) => {
+              const active = groupParam === grp.key;
+              return (
+                <button
+                  key={grp.key}
+                  type="button"
+                  onClick={() => setGroup(grp.key)}
+                  className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
+                  style={{
+                    backgroundColor: active
+                      ? "var(--primary)"
+                      : "var(--surface-secondary)",
+                    color: active ? "#FFFFFF" : "var(--text-secondary)",
+                  }}
+                >
+                  {grp.label}{" "}
+                  <span className="luna-count ml-1 opacity-80">
+                    {smartCounts[grp.key] ?? (tgEntitiesData ? 0 : "—")}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {error && (
+      {(tgError || tgMsgError) && (
         <div
-          className="neu-card rounded-xl px-4 py-3 text-xs"
+          className="luna-card neu-card flex items-center justify-between gap-3 p-4 text-xs"
           style={{ backgroundColor: "var(--surface-tertiary)" }}
         >
-          {error}
+          <span>{tabParam === "entities" ? tgError : tgMsgError}</span>
+          <button
+            type="button"
+            onClick={
+              tabParam === "entities" ? handleRefreshDialogs : fetchTriagedMessages
+            }
+            className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary"
+          >
+            Retry
+          </button>
         </div>
       )}
 
-      {feedback && (
-        <div
-          className="neu-inset font-mono-code rounded-xl px-4 py-3 text-xs"
-          style={{ backgroundColor: "var(--surface-secondary)" }}
-        >
-          {feedback}
-        </div>
-      )}
+      {/* List Body */}
+      <div className="luna-card neu-card p-2 sm:p-3">
+        {tabParam === "entities" ? (
+          tgLoading && entities.length === 0 ? (
+            <div className="space-y-2 p-1">
+              <div className="luna-skeleton h-16" />
+              <div className="luna-skeleton h-16" />
+              <div className="luna-skeleton h-16" />
+            </div>
+          ) : pagedEntities.length === 0 ? (
+            <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+              No Telegram dialogs match this filter.
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {pagedEntities.map((item, idx) => {
+                const isSelected = selectedIds.includes(item.id);
+                const isRowFocused = focusedIndex === idx;
+                const rowActions = buildEntityActions(item);
 
-      {/* Entity Cards */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {loading && entities.length === 0 ? (
-          <div
-            className="luna-card neu-card col-span-full rounded-xl p-8 text-center text-sm"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            Loading...
-          </div>
-        ) : filtered.length === 0 ? (
-          <div
-            className="luna-card neu-card col-span-full rounded-xl p-8 text-center text-sm"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            No Telegram dialogs found.
-          </div>
-        ) : (
-          filtered.map((item) => {
-            const isSelected = selectedIds.includes(item.id);
-            const isGroupOrBot = item.entity_type !== "private";
-            const isLeaveSuggested =
-              item.smart_category === "TRADING_SPAM" ||
-              item.smart_category === "AUTO_ADDED_UNNECESSARY";
-
-            return (
-              <div
-                key={item.id}
-                className="luna-card neu-card flex flex-col justify-between gap-3 rounded-xl p-4"
-                style={{
-                  boxShadow: isSelected
-                    ? "0 0 0 2px var(--accent), -8px -8px 20px var(--neu-shadow-light), 8px 8px 20px var(--neu-shadow-dark)"
-                    : undefined,
-                }}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {isGroupOrBot && (
+                return (
+                  <motion.div
+                    key={item.id}
+                    layout="position"
+                    className={`luna-row group flex items-start justify-between gap-2 p-3 ${
+                      isRowFocused ? "luna-row-selected" : ""
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      {selectMode && item.entity_type !== "private" && (
                         <button
                           type="button"
-                          onClick={() => toggleSelect(item.id)}
+                          onClick={() =>
+                            setSelectedIds((prev) =>
+                              prev.includes(item.id)
+                                ? prev.filter((x) => x !== item.id)
+                                : [...prev, item.id]
+                            )
+                          }
                           aria-label={`Select ${item.name}`}
-                          className="luna-focus neu-chip inline-flex items-center justify-center p-1"
+                          className="luna-focus tap-target flex shrink-0 items-center justify-center rounded-lg"
                           style={{
                             color: isSelected
                               ? "var(--accent)"
@@ -279,139 +623,445 @@ export default function TelegramControl() {
                         </button>
                       )}
 
-                      <span className="luna-badge luna-badge-secondary neu-chip font-mono-code uppercase">
-                        {item.entity_type === "bot" ? (
-                          <Bot className="h-3 w-3" />
-                        ) : (
-                          <Users className="h-3 w-3" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFocusedIndex(idx);
+                          setDetailItem({ type: "entities", item });
+                        }}
+                        className="luna-focus min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="luna-badge luna-badge-secondary">
+                            {item.entity_type === "bot" ? (
+                              <Bot className="h-3 w-3" />
+                            ) : (
+                              <Users className="h-3 w-3" />
+                            )}
+                            <span>{item.entity_type}</span>
+                          </span>
+                          <span className="luna-badge luna-badge-muted">
+                            {getSmartGroupMeta(item.smart_category).label}
+                          </span>
+                          {item.is_unnecessary && (
+                            <span className="luna-badge luna-badge-primary">
+                              Leave suggested
+                            </span>
+                          )}
+                          {item.unread_count > 0 && (
+                            <span className="luna-badge luna-badge-primary ml-auto">
+                              {item.unread_count} unread
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2">
+                          <h3 className="text-highlight line-clamp-1 text-sm font-semibold">
+                            {item.name}
+                          </h3>
+                          {item.username && (
+                            <span
+                              className="font-mono-code text-[11px]"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              @{item.username}
+                            </span>
+                          )}
+                        </div>
+
+                        {item.last_message && (
+                          <p
+                            className="mt-1 line-clamp-1 text-xs"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {item.last_message}
+                          </p>
                         )}
-                        <span>{item.entity_type}</span>
-                      </span>
-
-                      <span className="luna-badge luna-badge-muted neu-chip">
-                        {SMART_LABELS[item.smart_category] || item.smart_category}
-                      </span>
-
-                      {isLeaveSuggested && (
-                        <span className="luna-badge luna-badge-primary neu-chip">
-                          Leave Suggested
-                        </span>
-                      )}
+                      </button>
                     </div>
 
-                    {item.unread_count > 0 && (
-                      <span className="luna-badge luna-badge-primary neu-chip font-mono-code">
-                        {item.unread_count} unread
-                      </span>
-                    )}
-                  </div>
+                    {/* Desktop Hover / Focus Row Actions */}
+                    <div className="hidden shrink-0 items-center gap-1 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                      {rowActions.map((act) => {
+                        const Icon = act.icon;
+                        if (act.href) {
+                          return (
+                            <a
+                              key={act.key}
+                              href={act.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={act.label}
+                              title={act.label}
+                              className="luna-focus neu-chip inline-flex h-8 w-8 items-center justify-center"
+                              style={{
+                                backgroundColor: "var(--surface-secondary)",
+                                color: "var(--accent)",
+                              }}
+                            >
+                              <Icon className="h-3.5 w-3.5" />
+                            </a>
+                          );
+                        }
+                        return (
+                          <button
+                            key={act.key}
+                            type="button"
+                            onClick={act.onClick}
+                            aria-label={act.label}
+                            title={act.label}
+                            className="luna-focus neu-chip inline-flex h-8 w-8 items-center justify-center"
+                            style={{
+                              backgroundColor: "var(--surface-secondary)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            <Icon className="h-3.5 w-3.5" />
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                  <div>
-                    <h3 className="text-highlight text-sm font-semibold">
-                      {item.name}
-                    </h3>
-                    {item.username && (
-                      <p
-                        className="font-mono-code text-[11px]"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        @{item.username}
-                      </p>
-                    )}
-                    {item.last_message && (
-                      <p
-                        className="mt-1 line-clamp-2 text-xs"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {item.last_message}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {isGroupOrBot && (
-                  <div className="flex items-center justify-end gap-2 pt-1">
                     <button
                       type="button"
-                      disabled={leaving}
-                      onClick={() => executeBulkLeave([item.id])}
-                      className="luna-focus neu-button inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                      aria-label={`More actions for ${item.name}`}
+                      onClick={() => setActionSheetItem(item)}
+                      className="luna-focus neu-chip tap-target inline-flex shrink-0 items-center justify-center md:hidden"
                       style={{
                         backgroundColor: "var(--surface-secondary)",
-                        color: "var(--text-primary)",
+                        color: "var(--text-secondary)",
                       }}
                     >
-                      <LogOut className="h-3.5 w-3.5" />
-                      <span>Leave</span>
+                      <MoreHorizontal className="h-4 w-4" />
                     </button>
+                  </motion.div>
+                );
+              })}
+            </div>
+          )
+        ) : tgMsgLoading && tgMessages.length === 0 ? (
+          <div className="space-y-2 p-1">
+            <div className="luna-skeleton h-16" />
+            <div className="luna-skeleton h-16" />
+          </div>
+        ) : tgMessages.length === 0 ? (
+          <div className="flex flex-col items-center gap-3 p-8 text-center">
+            <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
+              No triaged Telegram messages recorded yet.
+            </span>
+            <button
+              type="button"
+              onClick={handleTriageUnread}
+              disabled={triaging}
+              className="luna-focus neu-button tap-target luna-btn luna-btn-primary disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{triaging ? "Triaging..." : "Triage Unread"}</span>
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {tgMessages.map((msg, idx) => {
+              const meta = getCategoryMeta(msg.category);
+              return (
+                <button
+                  key={msg.id}
+                  type="button"
+                  onClick={() => {
+                    setFocusedIndex(idx);
+                    setDetailItem({ type: "messages", item: msg });
+                  }}
+                  className={`luna-focus luna-row block w-full p-3 text-left ${
+                    focusedIndex === idx ? "luna-row-selected" : ""
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`luna-badge ${meta.badgeClass}`}>
+                      {meta.label}
+                    </span>
+                    {msg.subcategory && (
+                      <span className="luna-badge luna-badge-muted">
+                        {msg.subcategory}
+                      </span>
+                    )}
+                    <span
+                      className="font-mono-code ml-auto text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {formatShortDate(msg.received_at)}
+                    </span>
                   </div>
-                )}
-              </div>
-            );
-          })
+                  <div className="mt-1.5 flex items-baseline gap-2">
+                    <MessageSquare
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{ color: "var(--accent)" }}
+                    />
+                    <span className="truncate text-sm font-semibold">
+                      {msg.title || msg.sender_name}
+                    </span>
+                  </div>
+                  {msg.ai_summary && (
+                    <p
+                      className="mt-1 line-clamp-1 text-xs"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {msg.ai_summary}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         )}
       </div>
 
-      {/* Floating Bulk Action Bar */}
-      <AnimatePresence>
-        {selectedIds.length > 0 && (
-          <motion.div
-            initial={{ opacity: 0, y: 24 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 24 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="luna-card neu-card fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-3 px-5 py-3 md:bottom-6"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-primary)",
-            }}
+      {/* Pagination */}
+      {tabParam === "entities" && filteredEntities.length > PAGE_SIZE && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <button
+            type="button"
+            disabled={page === 0}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
           >
-            <span className="font-mono-code text-xs font-medium">
+            <ChevronLeft className="h-4 w-4" />
+            <span>Prev</span>
+          </button>
+          <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
+            Page {page + 1} of {entityTotalPages}
+          </span>
+          <button
+            type="button"
+            disabled={page + 1 >= entityTotalPages}
+            onClick={() => setPage((p) => p + 1)}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
+          >
+            <span>Next</span>
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {tabParam === "messages" && tgMsgTotal > PAGE_SIZE && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <button
+            type="button"
+            disabled={tgMsgPage === 0}
+            onClick={() => setTgMsgPage((p) => Math.max(0, p - 1))}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
+          >
+            <ChevronLeft className="h-4 w-4" />
+            <span>Prev</span>
+          </button>
+          <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
+            Page {tgMsgPage + 1} of {msgTotalPages}
+          </span>
+          <button
+            type="button"
+            disabled={tgMsgPage + 1 >= msgTotalPages}
+            onClick={() => setTgMsgPage((p) => p + 1)}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
+          >
+            <span>Next</span>
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Bulk Leave Floating Bar */}
+      <AnimatePresence>
+        {tabParam === "entities" && selectMode && selectedIds.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+            className="luna-surface-elevated fixed right-3 bottom-4 left-3 z-40 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-2.5 px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:pb-3"
+          >
+            <span className="luna-count text-xs font-semibold">
               {selectedIds.length} selected
             </span>
-
-            <button
-              type="button"
-              disabled={leaving}
-              onClick={() => {
-                setSelectedIds([]);
-                setConfirmBulk(false);
-              }}
-              className="luna-focus neu-button inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium"
-              style={{ backgroundColor: "var(--surface-secondary)" }}
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>Clear</span>
-            </button>
-
-            {!confirmBulk ? (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={leaving}
-                onClick={() => setConfirmBulk(true)}
-                className="luna-focus neu-button inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: "var(--primary)", color: "#FFFFFF" }}
+                onClick={() => setSelectedIds([])}
+                className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-secondary"
               >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>Leave Selected Groups</span>
+                Clear
               </button>
-            ) : (
               <button
                 type="button"
-                disabled={leaving}
-                onClick={() => executeBulkLeave(selectedIds)}
-                className="luna-focus neu-button inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium disabled:opacity-50"
-                style={{ backgroundColor: "var(--accent)", color: "#FFFFFF" }}
+                onClick={() =>
+                  setConfirmLeaveTarget({
+                    ids: selectedIds,
+                    title: `Leave ${selectedIds.length} Telegram groups?`,
+                    message:
+                      "Leaving deletes these Telegram dialogs from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+                  })
+                }
+                className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                <span>
-                  {leaving
-                    ? "Leaving..."
-                    : `Confirm Leave (${selectedIds.length})`}
-                </span>
+                <span>Leave Selected</span>
               </button>
-            )}
+            </div>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Mobile Action Sheet */}
+      <ActionSheet
+        open={Boolean(actionSheetItem)}
+        title={actionSheetItem?.name}
+        subtitle={
+          actionSheetItem?.username ? `@${actionSheetItem.username}` : actionSheetItem?.entity_type
+        }
+        actions={actionSheetItem ? buildEntityActions(actionSheetItem) : []}
+        onClose={() => setActionSheetItem(null)}
+      />
+
+      {/* Explicit Leave Confirmation */}
+      <ConfirmDialog
+        open={Boolean(confirmLeaveTarget)}
+        title={confirmLeaveTarget?.title || "Confirm leave"}
+        message={confirmLeaveTarget?.message || ""}
+        confirmLabel="Confirm Leave"
+        onCancel={() => setConfirmLeaveTarget(null)}
+        onConfirm={scheduleLeaveAfterConfirm}
+      />
+
+      {/* Detail Sheet */}
+      <AnimatePresence>
+        {detailItem && (
+          <div className="fixed inset-0 z-[60] flex justify-end">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={() => setDetailItem(null)}
+              className="fixed inset-0"
+              style={{ backgroundColor: "var(--scrim)" }}
+            />
+            <motion.aside
+              ref={detailRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Telegram details"
+              tabIndex={-1}
+              initial={{ x: "100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "100%" }}
+              transition={{ type: "spring", stiffness: 420, damping: 36 }}
+              className="luna-surface-elevated relative z-10 flex h-[100dvh] w-full flex-col overflow-y-auto rounded-none p-5 pt-[calc(1.25rem+env(safe-area-inset-top))] pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:max-w-lg md:rounded-l-2xl md:p-6"
+            >
+              <div className="flex items-start justify-between gap-3 pb-4">
+                <div className="min-w-0">
+                  <h3 className="break-words text-lg font-bold">
+                    {detailItem.item.name || detailItem.item.title}
+                  </h3>
+                  {detailItem.item.username && (
+                    <p className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
+                      @{detailItem.item.username}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailItem(null)}
+                  aria-label="Close details"
+                  className="luna-focus neu-button tap-target inline-flex shrink-0 items-center justify-center rounded-full p-2"
+                  style={{
+                    backgroundColor: "var(--surface-secondary)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {detailItem.type === "entities" ? (
+                <div className="space-y-4 text-xs">
+                  <div className="flex flex-wrap gap-2">
+                    {getTelegramEntityUrl(detailItem.item.username) && (
+                      <a
+                        href={getTelegramEntityUrl(detailItem.item.username)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="luna-focus neu-button tap-target luna-btn luna-btn-primary"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>Open in Telegram</span>
+                      </a>
+                    )}
+                    {detailItem.item.entity_type !== "private" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmLeaveTarget({
+                            ids: [detailItem.item.id],
+                            title: `Leave "${detailItem.item.name}"?`,
+                            message:
+                              "Leaving deletes this Telegram chat/channel from your account. Confirming starts a 5-second Undo window before calling Telegram.",
+                          })
+                        }
+                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>Leave</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(detailItem.item.id, pushNotice)}
+                      className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Copy ID</span>
+                    </button>
+                  </div>
+
+                  <div className="luna-card-muted space-y-2 p-4">
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Smart group:</span>{" "}
+                      <span>{getSmartGroupMeta(detailItem.item.smart_category).label}</span>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Type:</span>{" "}
+                      <span>{detailItem.item.entity_type}</span>
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Dialog ID:</span>{" "}
+                      <span className="font-mono-code">{detailItem.item.id}</span>
+                    </div>
+                  </div>
+
+                  {detailItem.item.last_message && (
+                    <div className="neu-inset p-3 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+                      {detailItem.item.last_message}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4 text-xs">
+                  <p className="text-sm leading-relaxed">
+                    {detailItem.item.ai_summary || "No summary."}
+                  </p>
+                  <div className="luna-card-muted space-y-1.5 p-4">
+                    <div>{detailItem.item.reasoning || "No reasoning recorded."}</div>
+                    <div className="font-mono-code pt-2" style={{ color: "var(--text-muted)" }}>
+                      Received: {formatShortDate(detailItem.item.received_at)}
+                    </div>
+                  </div>
+                  {detailItem.item.snippet && (
+                    <p className="neu-inset p-3 leading-relaxed break-words" style={{ color: "var(--text-secondary)" }}>
+                      {detailItem.item.snippet}
+                    </p>
+                  )}
+                </div>
+              )}
+            </motion.aside>
+          </div>
         )}
       </AnimatePresence>
     </div>

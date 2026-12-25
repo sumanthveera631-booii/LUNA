@@ -1,82 +1,187 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Calendar,
+  CheckSquare,
+  Copy,
   ExternalLink,
-  Mail,
-  MessageSquare,
+  MoreHorizontal,
   Play,
-  RefreshCw,
+  RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
+  Square,
+  Trash2,
   X,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { ActionSheet } from "../components/ui/ActionSheet.jsx";
+import { useOverlayEffects } from "../components/ui/OverlayModal.jsx";
+import { PageHeader } from "../components/ui/PageHeader.jsx";
+import { useLunaData } from "../context/LunaDataContext.jsx";
 import { useProfiles } from "../context/ProfileContext.jsx";
 import { apiRequest } from "../lib/api.js";
+import {
+  CATEGORIES,
+  formatShortDate,
+  getCategoryMeta,
+} from "../lib/categories.js";
+import { getGmailMessageUrl } from "../lib/messageLinks.js";
 import { supabase } from "../lib/supabase.js";
-import { CATEGORIES, formatShortDate, getCategoryMeta } from "../lib/categories.js";
-import { getGmailMessageUrl, getMessageUrl } from "../lib/messageLinks.js";
+import { copyToClipboard, useListKeyboard } from "../lib/useListKeyboard.js";
+
+const PAGE_SIZE = 50;
 
 export default function InboxExplorer() {
-  const { activePlatform, activeAccountKey, activeGmail } = useProfiles();
-  const connectedEmail = activeGmail?.account_key || null;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const categoryParam = searchParams.get("category") || "ALL";
+
+  const { activeGmail } = useProfiles();
+  const accountKey = activeGmail?.account_key || null;
+  const {
+    currentScope,
+    refreshStats,
+    scheduleUndoAction,
+    runGmailBulkWithLimit,
+    setBulkBarVisible,
+    pushNotice,
+  } = useLunaData();
 
   const [messages, setMessages] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState("");
-  const [gmailNotice, setGmailNotice] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("ALL");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedMessage, setSelectedMessage] = useState(null);
+  const [actionSheetRow, setActionSheetRow] = useState(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState(null);
 
-  const fetchMessages = useCallback(async () => {
-    if (!supabase) {
-      setError("Supabase client is not configured in frontend/.env.");
+  const fetchSeqRef = useRef(0);
+  const detailRef = useRef(null);
+
+  useOverlayEffects({
+    open: Boolean(selectedMessage),
+    onClose: () => setSelectedMessage(null),
+    containerRef: detailRef,
+  });
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    setPage(0);
+    setSelectedIds([]);
+  }, [accountKey, categoryParam, debouncedSearch]);
+
+  useEffect(() => {
+    setBulkBarVisible(selectMode && selectedIds.length > 0);
+    return () => setBulkBarVisible(false);
+  }, [selectMode, selectedIds.length, setBulkBarVisible]);
+
+  const fetchMessages = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!supabase) {
+        setError("Supabase client is not configured in frontend/.env.");
+        setLoading(false);
+        return;
+      }
+      if (!accountKey) {
+        setMessages([]);
+        setTotalCount(0);
+        setLoading(false);
+        return;
+      }
+
+      const seq = ++fetchSeqRef.current;
+      if (!silent) setLoading(true);
+      setError("");
+
+      const from = page * PAGE_SIZE;
+      const to = from + PAGE_SIZE - 1;
+
+      let query = supabase
+        .from("messages")
+        .select("*", { count: "exact" })
+        .eq("platform", "gmail")
+        .eq("account_key", accountKey);
+
+      if (categoryParam && categoryParam !== "ALL") {
+        query = query.eq("category", categoryParam);
+      }
+
+      if (debouncedSearch) {
+        const clean = debouncedSearch.replace(/[,()%]/g, " ").trim();
+        if (clean) {
+          query = query.or(
+            `title.ilike.%${clean}%,sender_name.ilike.%${clean}%,sender_handle.ilike.%${clean}%,ai_summary.ilike.%${clean}%,subcategory.ilike.%${clean}%`
+          );
+        }
+      }
+
+      const { data, error: queryError, count } = await query
+        .order("received_at", { ascending: false })
+        .range(from, to);
+
+      if (seq !== fetchSeqRef.current) return;
+
+      if (queryError) {
+        setError(queryError.message);
+      } else {
+        setMessages(data || []);
+        setTotalCount(count ?? 0);
+        setLastRefreshedAt(Date.now());
+      }
       setLoading(false);
-      return;
-    }
-
-    if (!activeAccountKey) {
-      setMessages([]);
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    setError("");
-    const { data, error: queryError } = await supabase
-      .from("messages")
-      .select("*")
-      .eq("platform", activePlatform)
-      .eq("account_key", activeAccountKey)
-      .order("received_at", { ascending: false })
-      .limit(200);
-
-    if (queryError) {
-      setError(queryError.message);
-    } else {
-      setMessages(data || []);
-    }
-    setLoading(false);
-  }, [activePlatform, activeAccountKey]);
+    },
+    [accountKey, categoryParam, debouncedSearch, page]
+  );
 
   useEffect(() => {
     setSelectedMessage(null);
-    setCategoryFilter("ALL");
+    setSelectMode(false);
+    setSelectedIds([]);
     fetchMessages();
   }, [fetchMessages]);
 
-  const handleRunScan = async () => {
+  const { focusedIndex, setFocusedIndex } = useListKeyboard({
+    items: messages,
+    enabled: !selectedMessage && !actionSheetRow,
+    onOpen: (msg) => setSelectedMessage(msg),
+  });
+
+  const setCategory = (catKey) => {
+    const next = new URLSearchParams(searchParams);
+    if (!catKey || catKey === "ALL") next.delete("category");
+    else next.set("category", catKey);
+    setSearchParams(next);
+  };
+
+  const handleScanInbox = async () => {
+    if (!accountKey) return;
     setScanning(true);
     setError("");
     try {
-      const endpoint =
-        activePlatform === "gmail"
-          ? "/api/triage/gmail?limit=10"
-          : "/api/triage/telegram?limit=15";
-      await apiRequest(endpoint, { method: "POST" });
-      await fetchMessages();
+      await apiRequest(
+        `/api/triage/gmail?limit=10&account_key=${encodeURIComponent(accountKey)}`,
+        { method: "POST" }
+      );
+      await Promise.all([
+        fetchMessages({ silent: true }),
+        refreshStats({ platform: "gmail", accountKey, silent: true }),
+      ]);
+      pushNotice("Gmail inbox triage finished.", "info");
     } catch (err) {
       setError(err.message || "Scan failed.");
     } finally {
@@ -84,96 +189,250 @@ export default function InboxExplorer() {
     }
   };
 
-  const filteredMessages = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return messages.filter((msg) => {
-      if (categoryFilter !== "ALL" && msg.category !== categoryFilter) {
-        return false;
-      }
-      if (!q) return true;
-      return [
-        msg.title,
-        msg.sender_name,
-        msg.sender_handle,
-        msg.ai_summary,
-        msg.subcategory,
-      ]
-        .filter(Boolean)
-        .some((field) => String(field).toLowerCase().includes(q));
+  const scheduleDecision = (rows, action) => {
+    if (!rows.length || !accountKey) return;
+    const ids = rows.map((r) => r.id);
+    const prevSnapshot = new Map(rows.map((r) => [r.id, { ...r }]));
+    const targetStatus = action === "APPROVE" ? "TRASHED" : "KEPT";
+
+    const applyLocalUpdate = (updatesMap) => {
+      setMessages((prev) =>
+        prev.map((m) => (updatesMap.has(m.id) ? updatesMap.get(m.id) : m))
+      );
+      setSelectedMessage((prev) =>
+        prev && updatesMap.has(prev.id) ? updatesMap.get(prev.id) : prev
+      );
+    };
+
+    const labelVerb = action === "APPROVE" ? "Move to Gmail Trash" : "Mark Keep Permanently";
+    scheduleUndoAction({
+      label: `${labelVerb} (${ids.length} email${ids.length > 1 ? "s" : ""})`,
+      scopeKey: `gmail:${accountKey}`,
+      onOptimistic: () => {
+        const nextMap = new Map();
+        for (const r of rows) {
+          nextMap.set(r.id, {
+            ...r,
+            deletion_status: targetStatus,
+            deletion_eligible: false,
+            keep_permanent: action === "KEEP",
+          });
+        }
+        applyLocalUpdate(nextMap);
+        setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+      },
+      onRollback: (failedIds) => {
+        const rollbackSet = new Set(failedIds || ids);
+        const restoreMap = new Map();
+        for (const id of rollbackSet) {
+          if (prevSnapshot.has(id)) restoreMap.set(id, prevSnapshot.get(id));
+        }
+        applyLocalUpdate(restoreMap);
+      },
+      execute: async () => {
+        const res = await runGmailBulkWithLimit(ids, action, 3);
+        if (res.failed.length > 0) {
+          const failedIdSet = res.failed.map((f) => f.id);
+          const restoreMap = new Map();
+          for (const fid of failedIdSet) {
+            if (prevSnapshot.has(fid)) restoreMap.set(fid, prevSnapshot.get(fid));
+          }
+          applyLocalUpdate(restoreMap);
+          pushNotice(
+            `${res.failed.length} of ${ids.length} email action(s) failed and were restored.`,
+            "error"
+          );
+        }
+        await refreshStats({ platform: "gmail", accountKey, silent: true });
+      },
     });
-  }, [messages, categoryFilter, searchQuery]);
+  };
+
+  const handleRestore = async (msg) => {
+    if (!msg?.id || !accountKey) return;
+    try {
+      await apiRequest("/api/cleanup/restore", {
+        method: "POST",
+        body: JSON.stringify({ message_id: msg.id }),
+      });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msg.id
+            ? { ...m, deletion_status: "RESTORED", keep_permanent: true }
+            : m
+        )
+      );
+      setSelectedMessage((prev) =>
+        prev?.id === msg.id
+          ? { ...prev, deletion_status: "RESTORED", keep_permanent: true }
+          : prev
+      );
+      await refreshStats({ platform: "gmail", accountKey, silent: true });
+      pushNotice("Restored email from Gmail Trash.", "info");
+    } catch (err) {
+      setError(err.message || "Restore failed.");
+    }
+  };
+
+  const toggleSelectId = (id) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const buildRowActions = (msg) => {
+    const gmailUrl = getGmailMessageUrl(msg.external_id, accountKey);
+    const canTrash =
+      msg.category === "COMMERCIAL" && msg.deletion_status !== "TRASHED";
+    const isTrashed = msg.deletion_status === "TRASHED";
+    const canKeep =
+      msg.category === "COMMERCIAL" &&
+      msg.deletion_status !== "KEPT" &&
+      !isTrashed;
+
+    const actions = [];
+    if (gmailUrl) {
+      actions.push({
+        key: "open",
+        label: "Open in Gmail",
+        icon: ExternalLink,
+        href: gmailUrl,
+        accent: true,
+      });
+    }
+    if (canKeep) {
+      actions.push({
+        key: "keep",
+        label: "Keep permanently",
+        icon: ShieldCheck,
+        onClick: () => scheduleDecision([msg], "KEEP"),
+      });
+    }
+    if (canTrash) {
+      actions.push({
+        key: "trash",
+        label: "Move to Trash",
+        icon: Trash2,
+        onClick: () => scheduleDecision([msg], "APPROVE"),
+      });
+    }
+    if (isTrashed) {
+      actions.push({
+        key: "restore",
+        label: "Restore from Trash",
+        icon: RotateCcw,
+        onClick: () => handleRestore(msg),
+      });
+    }
+    actions.push({
+      key: "copy",
+      label: "Copy message ID",
+      icon: Copy,
+      onClick: () => copyToClipboard(msg.external_id || msg.id, pushNotice),
+    });
+    return actions;
+  };
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const stats = currentScope.stats;
+
+  const selectedRows = useMemo(
+    () => messages.filter((m) => selectedIds.includes(m.id)),
+    [messages, selectedIds]
+  );
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <h2 className="text-highlight font-editorial inline-block text-2xl font-medium tracking-tight sm:text-3xl">
-            Inbox
-          </h2>
-          <span className="luna-badge luna-badge-primary neu-chip font-mono-code uppercase">
-            {activePlatform}
-          </span>
-        </div>
+    <div className="space-y-4 pb-20">
+      <PageHeader
+        title={
+          categoryParam === "ALL"
+            ? "All Mail"
+            : getCategoryMeta(categoryParam).label
+        }
+        lastRefreshedAt={lastRefreshedAt}
+        secondaryAction={{
+          label: "Sync",
+          onClick: () => fetchMessages(),
+          disabled: loading || !accountKey,
+          spinning: loading,
+        }}
+        primaryAction={{
+          label: scanning ? "Scanning..." : "Scan Inbox",
+          icon: <Play className="h-3.5 w-3.5" />,
+          onClick: handleScanInbox,
+          disabled: scanning || !accountKey,
+        }}
+      />
 
-        <button
-          type="button"
-          onClick={fetchMessages}
-          disabled={loading}
-          className="luna-focus neu-button inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-          style={{
-            backgroundColor: "var(--surface)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>Sync</span>
-        </button>
-      </div>
+      {/* Search, Select toggle & Horizontal Scrollable Category Chips */}
+      <div className="luna-card neu-card space-y-3 p-3.5 sm:p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+            <input
+              type="search"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search subjects, senders, or summaries..."
+              aria-label="Search Gmail messages"
+              className="luna-focus neu-inset tap-target w-full py-2 pr-3 pl-9 text-base md:min-h-[38px] md:text-sm"
+              style={{ backgroundColor: "var(--surface)" }}
+            />
+          </div>
 
-      {/* Filters */}
-      <div className="luna-card neu-card space-y-3 rounded-xl p-4">
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
-            style={{ color: "var(--text-muted)" }}
-          />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search messages..."
-            className="luna-focus neu-inset w-full rounded-lg py-2 pr-3 pl-9 text-sm placeholder:text-[var(--text-muted)]"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-primary)",
-            }}
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
-            onClick={() => setCategoryFilter("ALL")}
-            className="luna-focus neu-button rounded-full px-3 py-1 text-xs font-medium transition-colors"
+            onClick={() => {
+              setSelectMode((prev) => {
+                if (prev) setSelectedIds([]);
+                return !prev;
+              });
+            }}
+            aria-pressed={selectMode}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-secondary shrink-0"
+            style={{
+              backgroundColor: selectMode
+                ? "var(--primary)"
+                : "var(--surface-secondary)",
+              color: selectMode ? "#FFFFFF" : "var(--text-primary)",
+            }}
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            <span>{selectMode ? "Done" : "Select"}</span>
+          </button>
+        </div>
+
+        <div className="chip-scroll" role="tablist" aria-label="Category filter">
+          <button
+            type="button"
+            onClick={() => setCategory("ALL")}
+            className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
             style={{
               backgroundColor:
-                categoryFilter === "ALL"
+                categoryParam === "ALL"
                   ? "var(--primary)"
                   : "var(--surface-secondary)",
               color:
-                categoryFilter === "ALL" ? "#FFFFFF" : "var(--text-secondary)",
+                categoryParam === "ALL" ? "#FFFFFF" : "var(--text-secondary)",
             }}
           >
-            All ({messages.length})
+            All{" "}
+            <span className="luna-count ml-1 opacity-80">
+              {stats?.total_messages ?? "—"}
+            </span>
           </button>
+
           {CATEGORIES.map((cat) => {
-            const active = categoryFilter === cat.key;
+            const active = categoryParam === cat.key;
             return (
               <button
                 key={cat.key}
                 type="button"
-                onClick={() => setCategoryFilter(cat.key)}
-                className="luna-focus neu-button rounded-full px-3 py-1 text-xs font-medium transition-colors"
+                onClick={() => setCategory(cat.key)}
+                className="luna-focus neu-button tap-target-sm-md shrink-0 px-3 py-1.5 text-xs font-semibold"
                 style={{
                   backgroundColor: active
                     ? "var(--primary)"
@@ -181,271 +440,484 @@ export default function InboxExplorer() {
                   color: active ? "#FFFFFF" : "var(--text-secondary)",
                 }}
               >
-                {cat.label}
+                {cat.label}{" "}
+                <span className="luna-count ml-1 opacity-80">
+                  {stats?.category_counts?.[cat.key] ?? "—"}
+                </span>
               </button>
             );
           })}
         </div>
+
+        {selectMode && messages.length > 0 && (
+          <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedIds(
+                  selectedIds.length === messages.length
+                    ? []
+                    : messages.map((m) => m.id)
+                )
+              }
+              className="luna-focus neu-chip tap-target-sm-md px-3 py-1.5 font-semibold"
+              style={{
+                backgroundColor: "var(--surface-secondary)",
+                color: "var(--accent)",
+              }}
+            >
+              {selectedIds.length === messages.length
+                ? "Clear page"
+                : `Select page (${messages.length})`}
+            </button>
+            <span className="luna-count" style={{ color: "var(--text-muted)" }}>
+              {totalCount} total matches
+            </span>
+          </div>
+        )}
       </div>
 
       {error && (
         <div
-          className="neu-card rounded-xl px-4 py-3 text-xs"
-          style={{
-            backgroundColor: "var(--surface-tertiary)",
-          }}
+          className="luna-card neu-card flex items-center justify-between gap-3 p-4 text-xs"
+          style={{ backgroundColor: "var(--surface-tertiary)" }}
         >
-          {error}
-        </div>
-      )}
-
-      {gmailNotice && (
-        <div
-          className="neu-inset rounded-xl px-4 py-2.5 text-xs"
-          style={{
-            backgroundColor: "var(--surface-secondary)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          {gmailNotice}
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => fetchMessages()}
+            className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary"
+          >
+            Retry
+          </button>
         </div>
       )}
 
       {/* Message List */}
-      <div className="space-y-2.5">
-        {loading && messages.length === 0 ? (
-          <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            Loading...
+      <div className="luna-card neu-card p-2 sm:p-3">
+        {!accountKey ? (
+          <div className="p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
+            Connect or select a Gmail profile from the navigation drawer.
+          </div>
+        ) : loading && messages.length === 0 ? (
+          <div className="space-y-2 p-1">
+            <div className="luna-skeleton h-16" />
+            <div className="luna-skeleton h-16" />
+            <div className="luna-skeleton h-16" />
+            <div className="luna-skeleton h-16" />
           </div>
         ) : messages.length === 0 ? (
-          <div className="luna-card neu-card flex flex-col items-center gap-3 rounded-xl p-8 text-center">
+          <div className="flex flex-col items-center gap-3 p-8 text-center">
             <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-              No {activePlatform} messages synced for this profile.
+              No Gmail messages match this filter.
             </span>
             <button
               type="button"
-              onClick={handleRunScan}
+              onClick={handleScanInbox}
               disabled={scanning}
-              className="luna-focus neu-button inline-flex items-center gap-2 px-4 py-2 text-xs font-medium disabled:opacity-50"
-              style={{ backgroundColor: "var(--primary)", color: "#FFFFFF" }}
+              className="luna-focus neu-button tap-target luna-btn luna-btn-primary disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>{scanning ? "Scanning..." : "Run Scan"}</span>
+              <span>{scanning ? "Scanning..." : "Scan Inbox"}</span>
             </button>
           </div>
-        ) : filteredMessages.length === 0 ? (
-          <div className="luna-card neu-card rounded-xl p-8 text-center text-sm" style={{ color: "var(--text-secondary)" }}>
-            No messages found.
-          </div>
         ) : (
-          filteredMessages.map((msg) => {
-            const meta = getCategoryMeta(msg.category);
-            const gmailUrl = getMessageUrl(msg, connectedEmail);
-            return (
-              <div
-                key={msg.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => setSelectedMessage(msg)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    setSelectedMessage(msg);
-                  }
-                }}
-                className="luna-card neu-card luna-focus w-full cursor-pointer rounded-xl p-4 text-left transition-colors"
-                style={{
-                  boxShadow:
-                    selectedMessage?.id === msg.id
-                      ? "0 0 0 2px var(--accent), -8px -8px 20px var(--neu-shadow-light), 8px 8px 20px var(--neu-shadow-dark)"
-                      : undefined,
-                }}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="luna-badge luna-badge-muted neu-chip">
-                      {msg.platform === "telegram" ? (
-                        <MessageSquare className="h-3 w-3" />
-                      ) : (
-                        <Mail className="h-3 w-3" />
-                      )}
-                      <span className="uppercase">{msg.platform}</span>
-                    </span>
-                    <span className={`luna-badge neu-chip ${meta.badgeClass}`}>
-                      {meta.label}
-                    </span>
-                    {msg.subcategory && (
-                      <span className="luna-badge luna-badge-muted neu-chip">
-                        {msg.subcategory}
-                      </span>
+          <div className="space-y-1">
+            {messages.map((msg, idx) => {
+              const meta = getCategoryMeta(msg.category);
+              const isSelected = selectedIds.includes(msg.id);
+              const isRowFocused =
+                selectedMessage?.id === msg.id || focusedIndex === idx;
+              const rowActions = buildRowActions(msg);
+
+              return (
+                <motion.div
+                  key={msg.id}
+                  layout="position"
+                  className={`luna-row group flex items-start justify-between gap-2 p-3 ${
+                    isRowFocused ? "luna-row-selected" : ""
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    {selectMode && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectId(msg.id)}
+                        aria-label={`Select ${msg.title || msg.sender_name}`}
+                        className="luna-focus tap-target flex shrink-0 items-center justify-center rounded-lg"
+                        style={{
+                          color: isSelected
+                            ? "var(--accent)"
+                            : "var(--text-muted)",
+                        }}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="h-4 w-4" />
+                        ) : (
+                          <Square className="h-4 w-4" />
+                        )}
+                      </button>
                     )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {msg.platform === "gmail" &&
-                      (gmailUrl ? (
-                        <a
-                          href={gmailUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-label="Open email in Gmail"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setGmailNotice("");
-                          }}
-                          className="luna-focus neu-chip inline-flex items-center justify-center p-1.5"
-                          style={{
-                            backgroundColor: "var(--surface-secondary)",
-                            color: "var(--accent)",
-                          }}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFocusedIndex(idx);
+                        setSelectedMessage(msg);
+                      }}
+                      className="luna-focus min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`luna-badge ${meta.badgeClass}`}>
+                          {meta.label}
+                        </span>
+                        {msg.subcategory && (
+                          <span className="luna-badge luna-badge-muted">
+                            {msg.subcategory}
+                          </span>
+                        )}
+                        {msg.deletion_status &&
+                          msg.deletion_status !== "NONE" && (
+                            <span className="luna-badge luna-badge-muted">
+                              {msg.deletion_status}
+                            </span>
+                          )}
+                        <span
+                          className="font-mono-code ml-auto text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
-                      ) : (
+                          {formatShortDate(msg.received_at)}
+                        </span>
+                      </div>
+
+                      <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <h3 className="text-highlight line-clamp-1 text-sm font-semibold">
+                          {msg.title || "(No subject)"}
+                        </h3>
+                        <span
+                          className="truncate text-xs"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {msg.sender_name}
+                        </span>
+                      </div>
+
+                      {msg.ai_summary && (
+                        <p
+                          className="mt-1 line-clamp-1 text-xs"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {msg.ai_summary}
+                        </p>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Desktop Hover / Focus Row Actions */}
+                  <div className="hidden shrink-0 items-center gap-1 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                    {rowActions.map((act) => {
+                      const Icon = act.icon;
+                      if (act.href) {
+                        return (
+                          <a
+                            key={act.key}
+                            href={act.href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={act.label}
+                            title={act.label}
+                            className="luna-focus neu-chip inline-flex h-8 w-8 items-center justify-center"
+                            style={{
+                              backgroundColor: "var(--surface-secondary)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            <Icon className="h-3.5 w-3.5" />
+                          </a>
+                        );
+                      }
+                      return (
                         <button
+                          key={act.key}
                           type="button"
-                          aria-label="Open email in Gmail"
-                          title="Select a Gmail profile in the top Profile Switcher first."
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setGmailNotice(
-                              "Select or add a Gmail profile in the top Profile Switcher first."
-                            );
-                          }}
-                          className="luna-focus neu-chip inline-flex items-center justify-center p-1.5"
+                          onClick={act.onClick}
+                          aria-label={act.label}
+                          title={act.label}
+                          className="luna-focus neu-chip inline-flex h-8 w-8 items-center justify-center"
                           style={{
                             backgroundColor: "var(--surface-secondary)",
-                            color: "var(--text-muted)",
+                            color: "var(--text-secondary)",
                           }}
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
+                          <Icon className="h-3.5 w-3.5" />
                         </button>
-                      ))}
-                    <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
-                      {formatShortDate(msg.received_at)}
-                    </span>
+                      );
+                    })}
                   </div>
-                </div>
 
-                <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-2">
-                  <h3 className="text-highlight text-sm font-semibold">
-                    {msg.title || "(No subject)"}
-                  </h3>
-                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {msg.sender_name}
-                  </span>
-                </div>
-
-                {msg.ai_summary && (
-                  <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    {msg.ai_summary}
-                  </p>
-                )}
-
-                {msg.deadline && (
-                  <div
-                    className="font-mono-code mt-2 inline-flex items-center gap-1.5 text-[11px]"
-                    style={{ color: "var(--accent)" }}
+                  {/* Mobile single More button */}
+                  <button
+                    type="button"
+                    aria-label={`More actions for ${msg.title || msg.sender_name}`}
+                    onClick={() => setActionSheetRow(msg)}
+                    className="luna-focus neu-chip tap-target inline-flex shrink-0 items-center justify-center md:hidden"
+                    style={{
+                      backgroundColor: "var(--surface-secondary)",
+                      color: "var(--text-secondary)",
+                    }}
                   >
-                    <Calendar className="h-3 w-3" />
-                    <span>Deadline: {msg.deadline}</span>
-                  </div>
-                )}
-              </div>
-            );
-          })
+                    <MoreHorizontal className="h-4 w-4" />
+                  </button>
+                </motion.div>
+              );
+            })}
+          </div>
         )}
       </div>
 
-      {/* Slide-over Detail Drawer */}
+      {/* Pagination (50 per page) */}
+      {totalCount > PAGE_SIZE && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <button
+            type="button"
+            disabled={page === 0 || loading}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
+          >
+            <ChevronLeft className="h-4 w-4" />
+            <span>Prev</span>
+          </button>
+          <span className="luna-count text-xs" style={{ color: "var(--text-muted)" }}>
+            Page {page + 1} of {totalPages} · {totalCount} items
+          </span>
+          <button
+            type="button"
+            disabled={page + 1 >= totalPages || loading}
+            onClick={() => setPage((p) => p + 1)}
+            className="luna-focus neu-button tap-target luna-btn luna-btn-surface disabled:opacity-40"
+          >
+            <span>Next</span>
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Multi-Select Floating Bulk Action Bar */}
+      <AnimatePresence>
+        {selectMode && selectedIds.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+            className="luna-surface-elevated fixed right-3 bottom-4 left-3 z-40 mx-auto flex max-w-lg flex-wrap items-center justify-between gap-2.5 px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:pb-3"
+          >
+            <span className="luna-count text-xs font-semibold">
+              {selectedIds.length} selected
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-secondary"
+              >
+                Clear
+              </button>
+              {selectedRows.some((r) => r.category === "COMMERCIAL") && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      scheduleDecision(
+                        selectedRows.filter(
+                          (r) =>
+                            r.category === "COMMERCIAL" &&
+                            r.deletion_status !== "KEPT"
+                        ),
+                        "KEEP"
+                      )
+                    }
+                    className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-surface"
+                  >
+                    Keep
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      scheduleDecision(
+                        selectedRows.filter(
+                          (r) =>
+                            r.category === "COMMERCIAL" &&
+                            r.deletion_status !== "TRASHED"
+                        ),
+                        "APPROVE"
+                      )
+                    }
+                    className="luna-focus neu-button tap-target-sm-md luna-btn luna-btn-primary"
+                  >
+                    Trash
+                  </button>
+                </>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Mobile Bottom Action Sheet */}
+      <ActionSheet
+        open={Boolean(actionSheetRow)}
+        title={actionSheetRow?.title || "(No subject)"}
+        subtitle={actionSheetRow?.sender_name}
+        actions={actionSheetRow ? buildRowActions(actionSheetRow) : []}
+        onClose={() => setActionSheetRow(null)}
+      />
+
+      {/* Full-Screen (mobile) / Slide-Over (desktop) Detail Sheet */}
       <AnimatePresence>
         {selectedMessage && (
-          <div className="fixed inset-0 z-50 flex justify-end">
+          <div className="fixed inset-0 z-[60] flex justify-end">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
               onClick={() => setSelectedMessage(null)}
-              className="fixed inset-0 bg-black/60"
+              className="fixed inset-0"
+              style={{ backgroundColor: "var(--scrim)" }}
             />
+
             <motion.aside
+              ref={detailRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Message details"
+              tabIndex={-1}
               initial={{ x: "100%" }}
               animate={{ x: 0 }}
               exit={{ x: "100%" }}
-              transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-              className="relative z-10 flex h-full w-full max-w-lg flex-col overflow-y-auto p-6"
-              style={{
-                backgroundColor: "var(--surface)",
-                color: "var(--text-primary)",
-                boxShadow: "-12px 0 32px var(--shadow)",
-              }}
+              transition={{ type: "spring", stiffness: 420, damping: 36 }}
+              className="luna-surface-elevated relative z-10 flex h-[100dvh] w-full flex-col overflow-y-auto rounded-none p-5 pt-[calc(1.25rem+env(safe-area-inset-top))] pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:max-w-lg md:rounded-l-2xl md:p-6"
             >
-              <div className="flex items-start justify-between gap-4 pb-4">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className={`luna-badge neu-chip ${getCategoryMeta(selectedMessage.category).badgeClass}`}>
+              <div className="flex items-start justify-between gap-3 pb-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`luna-badge ${
+                        getCategoryMeta(selectedMessage.category).badgeClass
+                      }`}
+                    >
                       {selectedMessage.category}
                     </span>
                     {selectedMessage.subcategory && (
-                      <span className="luna-badge luna-badge-muted neu-chip">
+                      <span className="luna-badge luna-badge-muted">
                         {selectedMessage.subcategory}
                       </span>
                     )}
                   </div>
-                  <h3 className="text-highlight font-editorial mt-3 text-xl font-medium">
+                  <h3 className="mt-3 break-words text-lg font-bold">
                     {selectedMessage.title || "(No subject)"}
                   </h3>
-                  <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                  <p
+                    className="mt-1 break-all text-xs"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
                     {selectedMessage.sender_name}{" "}
-                    {selectedMessage.sender_handle ? `<${selectedMessage.sender_handle}>` : ""}
+                    {selectedMessage.sender_handle
+                      ? `<${selectedMessage.sender_handle}>`
+                      : ""}
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  {selectedMessage.platform === "gmail" &&
-                    (getGmailMessageUrl(selectedMessage.external_id, connectedEmail) ? (
-                      <a
-                        href={getGmailMessageUrl(
-                          selectedMessage.external_id,
-                          connectedEmail
-                        )}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="luna-focus neu-button inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
-                        style={{
-                          backgroundColor: "var(--primary)",
-                          color: "#FFFFFF",
-                        }}
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>Open in Gmail</span>
-                      </a>
-                    ) : (
-                      <span
-                        className="font-mono-code text-[11px]"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        Select a Gmail profile first.
-                      </span>
-                    ))}
-
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMessage(null)}
-                    aria-label="Close message details"
-                    className="luna-focus neu-button rounded-lg p-1.5"
-                    style={{
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedMessage(null)}
+                  aria-label="Close message details"
+                  className="luna-focus neu-button tap-target inline-flex shrink-0 items-center justify-center rounded-full p-2"
+                  style={{
+                    backgroundColor: "var(--surface-secondary)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
 
-              <div className="mt-5 space-y-5 text-sm">
+              <div className="flex flex-wrap gap-2 pb-4">
+                {getGmailMessageUrl(selectedMessage.external_id, accountKey) && (
+                  <a
+                    href={getGmailMessageUrl(
+                      selectedMessage.external_id,
+                      accountKey
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="luna-focus neu-button tap-target luna-btn luna-btn-primary"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Open in Gmail</span>
+                  </a>
+                )}
+                {selectedMessage.category === "COMMERCIAL" &&
+                  selectedMessage.deletion_status !== "TRASHED" && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          scheduleDecision([selectedMessage], "KEEP")
+                        }
+                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        <span>Keep</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          scheduleDecision([selectedMessage], "APPROVE")
+                        }
+                        className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Move to Trash</span>
+                      </button>
+                    </>
+                  )}
+                {selectedMessage.deletion_status === "TRASHED" && (
+                  <button
+                    type="button"
+                    onClick={() => handleRestore(selectedMessage)}
+                    className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Restore from Trash</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyToClipboard(
+                      selectedMessage.external_id || selectedMessage.id,
+                      pushNotice
+                    )
+                  }
+                  className="luna-focus neu-button tap-target luna-btn luna-btn-secondary"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Copy ID</span>
+                </button>
+              </div>
+
+              <div className="space-y-4 text-sm">
                 <div>
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                    <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                  <div
+                    className="flex items-center gap-1.5 text-xs font-semibold"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    <Sparkles
+                      className="h-3.5 w-3.5"
+                      style={{ color: "var(--accent)" }}
+                    />
                     <span>Summary</span>
                   </div>
                   <p className="mt-1.5 leading-relaxed">
@@ -453,17 +925,25 @@ export default function InboxExplorer() {
                   </p>
                 </div>
 
-                <div className="luna-card-muted rounded-xl p-4">
-                  <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+                <div className="luna-card-muted p-4">
+                  <div
+                    className="text-xs font-semibold"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     Reasoning
                   </div>
-                  <p className="mt-1.5 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                  <p
+                    className="mt-1.5 text-xs leading-relaxed"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
                     {selectedMessage.reasoning || "None"}
                   </p>
 
-                  <div className="font-mono-code mt-4 grid grid-cols-2 gap-3 pt-3 text-xs">
+                  <div className="font-mono-code mt-4 grid grid-cols-2 gap-3 text-xs">
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Confidence:</span>{" "}
+                      <span style={{ color: "var(--text-muted)" }}>
+                        Confidence:
+                      </span>{" "}
                       <span>
                         {selectedMessage.confidence != null
                           ? `${Math.round(Number(selectedMessage.confidence) * 100)}%`
@@ -471,58 +951,42 @@ export default function InboxExplorer() {
                       </span>
                     </div>
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Priority:</span>{" "}
+                      <span style={{ color: "var(--text-muted)" }}>
+                        Priority:
+                      </span>{" "}
                       <span>{selectedMessage.priority || "—"}</span>
                     </div>
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Action Required:</span>{" "}
+                      <span style={{ color: "var(--text-muted)" }}>
+                        Action required:
+                      </span>{" "}
                       <span>{selectedMessage.action_required ? "Yes" : "No"}</span>
                     </div>
                     <div>
-                      <span style={{ color: "var(--text-muted)" }}>Deadline:</span>{" "}
-                      <span>{selectedMessage.deadline || "None"}</span>
+                      <span style={{ color: "var(--text-muted)" }}>
+                        Deadline:
+                      </span>{" "}
+                      <span className="inline-flex items-center gap-1">
+                        {selectedMessage.deadline && (
+                          <Calendar className="h-3 w-3" />
+                        )}
+                        {selectedMessage.deadline || "None"}
+                      </span>
                     </div>
                   </div>
                 </div>
 
-                {selectedMessage.suggested_action && (
-                  <div>
-                    <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                      Suggested Action
-                    </div>
-                    <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                      {selectedMessage.suggested_action}
-                    </p>
-                  </div>
-                )}
-
-                {Array.isArray(selectedMessage.secondary_labels) &&
-                  selectedMessage.secondary_labels.length > 0 && (
-                    <div>
-                      <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                        Multi-Labels
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {selectedMessage.secondary_labels.map((lbl) => (
-                          <span key={lbl} className="luna-badge luna-badge-secondary neu-chip">
-                            {lbl}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
                 {selectedMessage.snippet && (
                   <div>
-                    <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                      Message Snippet
+                    <div
+                      className="text-xs font-semibold"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      Snippet
                     </div>
                     <p
-                      className="neu-inset mt-1.5 rounded-lg p-3 text-xs leading-relaxed"
-                      style={{
-                        backgroundColor: "var(--surface-secondary)",
-                        color: "var(--text-secondary)",
-                      }}
+                      className="neu-inset mt-1.5 p-3 text-xs leading-relaxed break-words"
+                      style={{ color: "var(--text-secondary)" }}
                     >
                       {selectedMessage.snippet}
                     </p>

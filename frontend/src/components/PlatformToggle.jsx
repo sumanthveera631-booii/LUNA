@@ -1,5 +1,6 @@
 import { motion } from "motion/react";
 import { Mail, Send } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useProfiles } from "../context/ProfileContext.jsx";
 
 const PLATFORMS = [
@@ -7,15 +8,29 @@ const PLATFORMS = [
   { key: "telegram", label: "Telegram", icon: Send },
 ];
 
-export function PlatformToggle() {
+export function PlatformToggle({ layoutId = "luna-platform-pill", onSwitched }) {
   const { activePlatform, setActivePlatform } = useProfiles();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const handleSelect = (nextPlatform) => {
+    if (nextPlatform === activePlatform) return;
+    setActivePlatform(nextPlatform);
+
+    // Ensure platform switch always lands on a valid route.
+    if (nextPlatform === "gmail" && location.pathname === "/telegram") {
+      navigate("/inbox", { replace: true });
+    } else if (nextPlatform === "telegram" && location.pathname === "/inbox") {
+      navigate("/telegram", { replace: true });
+    }
+    onSwitched?.(nextPlatform);
+  };
 
   return (
     <div
       role="group"
       aria-label="Workspace platform switcher"
-      className="neu-inset inline-flex items-center gap-1 rounded-full p-1"
-      style={{ backgroundColor: "var(--surface-secondary)" }}
+      className="neu-inset grid w-full grid-cols-2 gap-1 p-1"
     >
       {PLATFORMS.map((item) => {
         const Icon = item.icon;
@@ -24,26 +39,24 @@ export function PlatformToggle() {
           <button
             key={item.key}
             type="button"
-            onClick={() => setActivePlatform(item.key)}
+            onClick={() => handleSelect(item.key)}
             aria-label={`Switch to ${item.label} workspace`}
             aria-pressed={active}
-            className="luna-focus relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors"
+            className="luna-focus tap-target-sm-md relative flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors"
             style={{
               color: active ? "#FFFFFF" : "var(--text-secondary)",
             }}
           >
             {active && (
               <motion.span
-                layoutId="luna-platform-pill"
+                layoutId={layoutId}
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                className="neu-button absolute inset-0 rounded-full"
+                className="neu-button absolute inset-0 rounded-lg"
                 style={{ backgroundColor: "var(--primary)" }}
               />
             )}
-            <Icon className="relative z-10 h-3.5 w-3.5" />
-            <span className="relative z-10 hidden sm:inline">
-              {item.label}
-            </span>
+            <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+            <span className="relative z-10 truncate">{item.label}</span>
           </button>
         );
       })}

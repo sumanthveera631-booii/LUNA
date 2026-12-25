@@ -25,3 +25,26 @@ def check_db_connection() -> bool:
         return True
     except Exception:
         return False
+
+
+def get_existing_external_ids(
+    db, platform: str, external_ids: list[str], account_key: str
+) -> set[str]:
+    """Return existing external_ids for (platform, account_key) in a single batched .in_() query."""
+    clean_ids = list(dict.fromkeys(str(eid) for eid in external_ids if eid))
+    if not clean_ids:
+        return set()
+
+    res = (
+        db.table("messages")
+        .select("external_id")
+        .eq("platform", platform)
+        .eq("account_key", account_key)
+        .in_("external_id", clean_ids)
+        .execute()
+    )
+    return {
+        str(row["external_id"])
+        for row in (res.data or [])
+        if row.get("external_id")
+    }

@@ -169,6 +169,37 @@ def get_active_profile(platform: str) -> dict | None:
     return fallback.data[0] if fallback.data else None
 
 
+def get_profile(platform: str, account_key: str) -> dict | None:
+    """Look up a specific saved profile by (platform, account_key) without fallback."""
+    if platform not in {"gmail", "telegram"}:
+        raise ValueError(f"Unsupported platform: {platform}")
+
+    clean_key = account_key.strip()
+    if not clean_key:
+        return None
+
+    db = _require_supabase()
+    res = (
+        db.table("luna_profiles")
+        .select("*")
+        .eq("platform", platform)
+        .eq("account_key", clean_key)
+        .limit(1)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def resolve_profile(platform: str, account_key: str | None = None) -> dict | None:
+    """Resolve an explicit profile (raising LookupError if missing) or the active profile."""
+    if account_key is not None:
+        profile = get_profile(platform, account_key)
+        if profile is None:
+            raise LookupError(f"Profile {platform}:{account_key} not found.")
+        return profile
+    return get_active_profile(platform)
+
+
 def set_active_profile(platform: str, account_key: str) -> dict:
     """Switch the active profile for Gmail or Telegram."""
     if platform not in {"gmail", "telegram"}:

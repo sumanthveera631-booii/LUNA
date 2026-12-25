@@ -5,16 +5,6 @@ export const CATEGORIES = [
     badgeClass: "luna-badge-primary",
   },
   {
-    key: "COMMERCIAL",
-    label: "Commercial",
-    badgeClass: "luna-badge-secondary",
-  },
-  {
-    key: "NEWSLETTERS",
-    label: "Newsletters",
-    badgeClass: "luna-badge-muted",
-  },
-  {
     key: "PERSONAL",
     label: "Personal",
     badgeClass: "luna-badge-primary",
@@ -25,15 +15,35 @@ export const CATEGORIES = [
     badgeClass: "luna-badge-secondary",
   },
   {
+    key: "NEWSLETTERS",
+    label: "Newsletters",
+    badgeClass: "luna-badge-muted",
+  },
+  {
+    key: "COMMERCIAL",
+    label: "Commercial",
+    badgeClass: "luna-badge-secondary",
+  },
+  {
     key: "LOW_PRIORITY",
     label: "Low Priority",
     badgeClass: "luna-badge-muted",
   },
   {
     key: "SPAM_SUSPICIOUS",
-    label: "Spam & Suspicious",
+    label: "Spam / Suspicious",
     badgeClass: "luna-badge-secondary",
   },
+];
+
+export const SMART_GROUPS = [
+  { key: "MOVIES_MEDIA", label: "Movies & Media" },
+  { key: "BOTS", label: "Bots" },
+  { key: "SHOPPING_DEALS", label: "Shopping Deals" },
+  { key: "FACTS_LEARNING", label: "Facts & Learning" },
+  { key: "TRADING_SPAM", label: "Trading / Spam" },
+  { key: "AUTO_ADDED_UNNECESSARY", label: "Auto-Added / Unnecessary" },
+  { key: "PERSONAL_OTHER", label: "Contacts / Other" },
 ];
 
 export function getCategoryMeta(categoryKey) {
@@ -42,6 +52,15 @@ export function getCategoryMeta(categoryKey) {
       key: categoryKey || "UNKNOWN",
       label: categoryKey || "Unknown",
       badgeClass: "luna-badge-muted",
+    }
+  );
+}
+
+export function getSmartGroupMeta(groupKey) {
+  return (
+    SMART_GROUPS.find((item) => item.key === groupKey) || {
+      key: groupKey || "PERSONAL_OTHER",
+      label: groupKey || "Contacts / Other",
     }
   );
 }
@@ -56,4 +75,21 @@ export function formatShortDate(iso) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export function formatRelativeTime(timestampMs) {
+  if (!timestampMs) return "Never";
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 10) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return formatShortDate(new Date(timestampMs).toISOString());
+}
+
+export function getTelegramEntityUrl(username) {
+  const clean = String(username || "").trim().replace(/^@+/, "");
+  return clean ? `https://t.me/${encodeURIComponent(clean)}` : null;
 }

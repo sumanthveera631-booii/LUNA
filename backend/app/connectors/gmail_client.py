@@ -14,8 +14,9 @@ from app.connectors.profile_manager import (
     get_active_profile,
     get_gmail_token_path,
     register_profile,
+    resolve_profile,
 )
-from app.db.supabase_client import supabase
+from app.db.supabase_client import get_existing_external_ids, supabase
 
 logger = logging.getLogger(__name__)
 
@@ -74,18 +75,8 @@ def migrate_legacy_gmail_token() -> dict | None:
 
 def get_gmail_service(account_key: str | None = None):
     """Return (Gmail API service, account_key) for the requested or active profile."""
-    profile = None
-    if account_key:
-        db = _require_supabase()
-        res = (
-            db.table("luna_profiles")
-            .select("*")
-            .eq("platform", "gmail")
-            .eq("account_key", account_key)
-            .limit(1)
-            .execute()
-        )
-        profile = res.data[0] if res.data else None
+    if account_key is not None:
+        profile = resolve_profile("gmail", account_key)
     else:
         profile = get_active_profile("gmail")
         if profile is None and LEGACY_TOKEN_PATH.exists():
@@ -427,9 +418,10 @@ def _classify_and_store_message(
     label_cache: dict[str, str],
     retention_days: int,
     audit_action: str,
+    skip_existing_check: bool = False,
 ) -> tuple[str, bool]:
     """Process one Gmail message; returns (category, skipped)."""
-    if get_existing_message(gmail_id, account_key):
+    if not skip_existing_check and get_existing_message(gmail_id, account_key):
         return "", True
 
     email_data = extract_email_data(service, gmail_id)
@@ -458,12 +450,15 @@ def _classify_and_store_message(
     return decision["primary_category"], False
 
 
-def triage_unread_emails(max_results: int = 10) -> dict:
-    """Classify unread inbox emails for the active Gmail profile."""
+def triage_unread_emails(
+    max_results: int = 10, account_key: str | None = None
+) -> dict:
+    """Classify unread inbox emails for the requested or active Gmail profile."""
     if not 1 <= max_results <= 100:
         raise ValueError("max_results must be between 1 and 100.")
 
-    service, account_key = get_gmail_service()
+    db = _require_supabase()
+    service, resolved_key = get_gmail_service(account_key=account_key)
     label_cache = _fetch_label_map(service)
     retention_days = _get_retention_days()
 
@@ -474,8 +469,16 @@ def triage_unread_emails(max_results: int = 10) -> dict:
         .execute()
     )
 
+    msg_refs = listing.get("messages", [])
+    existing_ids = get_existing_external_ids(
+        db,
+        "gmail",
+        [ref["id"] for ref in msg_refs if ref.get("id")],
+        resolved_key,
+    )
+
     counts = {
-        "account_key": account_key,
+        "account_key": resolved_key,
         "processed": 0,
         "skipped": 0,
         "failed": 0,
@@ -483,21 +486,28 @@ def triage_unread_emails(max_results: int = 10) -> dict:
         "errors": [],
     }
 
-    for msg_ref in listing.get("messages", []):
+    for msg_ref in msg_refs:
         gmail_id = msg_ref["id"]
+        if gmail_id in existing_ids:
+            counts["processed"] += 1
+            counts["skipped"] += 1
+            continue
+
         try:
             category, skipped = _classify_and_store_message(
                 service,
                 gmail_id,
-                account_key,
+                resolved_key,
                 label_cache,
                 retention_days,
                 "TRIAGED_UNREAD",
+                skip_existing_check=True,
             )
             counts["processed"] += 1
             if skipped:
                 counts["skipped"] += 1
             else:
+                existing_ids.add(gmail_id)
                 counts["categories"][category] += 1
         except Exception as exc:
             logger.exception("Failed to triage Gmail message %s", gmail_id)
@@ -507,23 +517,28 @@ def triage_unread_emails(max_results: int = 10) -> dict:
     return counts
 
 
-def _get_or_create_scan_job() -> dict:
-    """Resume the latest active/paused Gmail scan job or start a new one."""
+def _get_or_create_scan_job(account_key: str) -> dict:
+    """Resume the latest active/paused Gmail scan job for account_key or start a new one."""
     db = _require_supabase()
     latest = (
         db.table("scan_jobs")
         .select("*")
         .eq("platform", "gmail")
+        .eq("account_key", account_key)
         .order("started_at", desc=True)
         .limit(1)
         .execute()
     )
-    if latest.data and latest.data[0].get("status") in {"RUNNING", "PAUSED"}:
+    if latest.data:
         job = latest.data[0]
-        db.table("scan_jobs").update(
-            {"status": "RUNNING", "updated_at": datetime.now(timezone.utc).isoformat()}
-        ).eq("id", job["id"]).execute()
-        return job
+        if (
+            job.get("account_key") == account_key
+            and job.get("status") in {"RUNNING", "PAUSED"}
+        ):
+            db.table("scan_jobs").update(
+                {"status": "RUNNING", "updated_at": datetime.now(timezone.utc).isoformat()}
+            ).eq("id", job["id"]).execute()
+            return job
 
     now = datetime.now(timezone.utc).isoformat()
     created = (
@@ -531,6 +546,7 @@ def _get_or_create_scan_job() -> dict:
         .insert(
             {
                 "platform": "gmail",
+                "account_key": account_key,
                 "next_page_token": None,
                 "status": "RUNNING",
                 "total_processed": 0,
@@ -546,16 +562,18 @@ def _get_or_create_scan_job() -> dict:
     return created.data[0]
 
 
-def run_historical_scan(batch_size: int = 25) -> dict:
-    """Scan a batch of inbox emails for the active Gmail profile."""
+def run_historical_scan(
+    batch_size: int = 25, account_key: str | None = None
+) -> dict:
+    """Scan a batch of inbox emails for the requested or active Gmail profile."""
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size must be between 1 and 100.")
 
     db = _require_supabase()
-    service, account_key = get_gmail_service()
+    service, resolved_key = get_gmail_service(account_key=account_key)
     label_cache = _fetch_label_map(service)
     retention_days = _get_retention_days()
-    job = _get_or_create_scan_job()
+    job = _get_or_create_scan_job(resolved_key)
 
     list_kwargs = {
         "userId": "me",
@@ -576,27 +594,41 @@ def run_historical_scan(batch_size: int = 25) -> dict:
         ).eq("id", job["id"]).execute()
         raise exc
 
+    msg_refs = listing.get("messages", [])
+    existing_ids = get_existing_external_ids(
+        db,
+        "gmail",
+        [ref["id"] for ref in msg_refs if ref.get("id")],
+        resolved_key,
+    )
+
     batch_processed = 0
     batch_classified = 0
     batch_skipped = 0
     batch_failed = 0
     errors = []
 
-    for msg_ref in listing.get("messages", []):
+    for msg_ref in msg_refs:
         gmail_id = msg_ref["id"]
         batch_processed += 1
+        if gmail_id in existing_ids:
+            batch_skipped += 1
+            continue
+
         try:
             _, skipped = _classify_and_store_message(
                 service,
                 gmail_id,
-                account_key,
+                resolved_key,
                 label_cache,
                 retention_days,
                 "HISTORICAL_CLASSIFIED",
+                skip_existing_check=True,
             )
             if skipped:
                 batch_skipped += 1
             else:
+                existing_ids.add(gmail_id)
                 batch_classified += 1
         except Exception as exc:
             logger.exception("Historical scan error on %s", gmail_id)
@@ -606,7 +638,7 @@ def run_historical_scan(batch_size: int = 25) -> dict:
                 action_type="SCAN_ERROR",
                 target_summary=f"Failed message {gmail_id}",
                 reasoning=str(exc),
-                account_key=account_key,
+                account_key=resolved_key,
                 details={"external_id": gmail_id},
             )
 
@@ -626,7 +658,7 @@ def run_historical_scan(batch_size: int = 25) -> dict:
 
     return {
         "job_id": job["id"],
-        "account_key": account_key,
+        "account_key": resolved_key,
         "status": new_status,
         "has_more": bool(next_page_token),
         "batch": {
@@ -662,18 +694,30 @@ def restore_gmail_message(external_id: str, account_key: str | None = None) -> d
     )
 
 
-def get_latest_scan_status() -> dict | None:
-    """Return the most recent Gmail scan_jobs row."""
+def get_latest_scan_status(account_key: str | None = None) -> dict | None:
+    """Return the most recent Gmail scan_jobs row for a specific or active account."""
     db = _require_supabase()
+    target_key = account_key.strip() if account_key is not None else None
+    if target_key is None:
+        active = get_active_profile("gmail")
+        target_key = active.get("account_key") if active else None
+
+    if not target_key:
+        return None
+
     res = (
         db.table("scan_jobs")
         .select("*")
         .eq("platform", "gmail")
+        .eq("account_key", target_key)
         .order("started_at", desc=True)
         .limit(1)
         .execute()
     )
-    return res.data[0] if res.data else None
+    row = res.data[0] if res.data else None
+    if row and row.get("account_key") == target_key:
+        return row
+    return None
 
 
 def handle_cleanup_decision(message_id: str, action: str) -> dict:
@@ -809,27 +853,56 @@ def _count_messages(
 def get_system_stats(
     account_keys: list[str] | None = None,
     platform: str | None = None,
+    account_key: str | None = None,
 ) -> dict:
-    """Aggregate category counts and cleanup queue metrics scoped to platform & active accounts."""
-    total_messages = _count_messages(account_keys=account_keys, platform=platform)
+    """Aggregate category counts and cleanup queue metrics scoped to platform & account_key."""
+    scoped_keys = list(
+        dict.fromkeys(
+            k.strip()
+            for k in ([account_key] if account_key else []) + (account_keys or [])
+            if k and k.strip()
+        )
+    ) or None
+
+    total_messages = _count_messages(account_keys=scoped_keys, platform=platform)
     category_counts = {
-        cat: _count_messages(account_keys=account_keys, platform=platform, category=cat)
+        cat: _count_messages(account_keys=scoped_keys, platform=platform, category=cat)
         for cat in PRIMARY_CATEGORIES
     }
     pending_deletions = _count_messages(
-        account_keys=account_keys, platform=platform, deletion_status="PENDING_REVIEW"
+        account_keys=scoped_keys, platform=platform, deletion_status="PENDING_REVIEW"
     )
     scheduled_cleanups = _count_messages(
-        account_keys=account_keys,
+        account_keys=scoped_keys,
         platform=platform,
         deletion_status="PENDING_REVIEW",
         deletion_scheduled_not_null=True,
     )
     trashed_count = _count_messages(
-        account_keys=account_keys, platform=platform, deletion_status="TRASHED"
+        account_keys=scoped_keys, platform=platform, deletion_status="TRASHED"
     )
 
-    latest_scan = get_latest_scan_status()
+    latest_scan = None
+    if platform != "telegram":
+        if scoped_keys and len(scoped_keys) == 1:
+            latest_scan = get_latest_scan_status(account_key=scoped_keys[0])
+        elif scoped_keys:
+            db = _require_supabase()
+            res = (
+                db.table("scan_jobs")
+                .select("*")
+                .eq("platform", "gmail")
+                .in_("account_key", scoped_keys)
+                .order("started_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            candidate = res.data[0] if res.data else None
+            if candidate and candidate.get("account_key") in scoped_keys:
+                latest_scan = candidate
+        else:
+            latest_scan = get_latest_scan_status()
+
     scan_failures = latest_scan.get("total_failed", 0) if latest_scan else 0
 
     return {

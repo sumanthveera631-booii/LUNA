@@ -48,7 +48,7 @@ LUNA enforces a strict **non-destructive, permission-based cleanup policy** (`gm
 
 ## 4. Tech Stack & Free-Tier Architecture
 
-- **Frontend:** React + Vite (**JavaScript `.jsx` only**, no TypeScript), Tailwind CSS v4, Motion (`motion/react`), Lucide icons — built on a handcrafted editorial warm dark-ink design system (`#111110` canvas, `#181816` surface, `#272624` hairlines, `#D96B43` terracotta, `#6E9E75` sage).
+- **Frontend:** React + Vite (**JavaScript `.jsx` only**, no TypeScript), Tailwind CSS v4, Motion (`motion/react`), Lucide icons — built with `Plus Jakarta Sans` + `JetBrains Mono` typography, OLED Dark (`#000000` + `#8B5CF6`) and Soft Light (`#F2F2F2` + `#2563EB`) themes, borderless Neumorphism, an in-house SWR data store, `Ctrl+K` Command Palette, and 5-second Undo safety controls.
 - **Backend:** Python FastAPI, APScheduler (scheduled polling & reminder sweeps), Google Gemini API (`google-genai` structured JSON output), Gmail API (`https://www.googleapis.com/auth/gmail.modify` non-destructive scope), and Telethon (Telegram connector).
 - **Database:** Supabase PostgreSQL with Realtime subscriptions, `messages`, `reminders`, `scan_jobs`, `luna_settings`, `approval_queue`, and `audit_logs`.
 
@@ -128,22 +128,25 @@ LUNA runs an embedded `AsyncIOScheduler` inside FastAPI's `lifespan` with 4 back
 
 ### UI & Dual-Theme System
 
-- **Dark Mode (OLED Black + Purple):** Pure `#000000` canvas, `#0A0A0A`–`#171323` surfaces, high-contrast `#F5F3FF` / `#C4BDD4` typography, and `#8B5CF6` / `#A78BFA` violet accents across all badges, borders, and telemetry indicators.
-- **Light Mode (Minimal Neutral + Blue):** Soft neutral `#F2F2F2` canvas with crisp `#FFFFFF` cards, high-contrast `#111111` typography, `#0F0F0F` primary actions, and `#2563EB` blue highlights.
-- **Circular Spreading Paint Reveal:** Theme switching captures the toggle button center coordinates and animates a `750ms` `cubic-bezier(0.22, 1, 0.36, 1)` circular `clip-path` via the View Transitions API (`document.startViewTransition`) with a Web Animations API overlay fallback and full `prefers-reduced-motion` support.
-- **Neumorphic Depth & Text Highlight Effects:** LUNA uses borderless Neumorphic surfaces differentiated solely by paired soft shadows (`.neu-card`, `.neu-inset`, `.neu-button`, `.neu-chip`, `.neu-progress`), smooth delayed card lifts (`320ms`, `60ms` delay), and subtle scale-up `.text-highlight` hovers across both themes while preserving keyboard focus rings and reduced-motion preferences.
-- **Dual-AI Chat Drawer:** A global bottom-right launcher opens a half-page slide-over drawer (`ChatDrawer`) backed by `POST /api/chat/ask`. Queries run grounded citation search over indexed Gmail and Telegram messages in Supabase via `ai_router.py`, automatically failing over between **Google Gemini** and **Groq (`openai/gpt-oss-120b`)** on rate limits, timeouts, or API errors.
-- **Direct Gmail Deep-Links:** Every Gmail message card, detail drawer header, and `ChatDrawer` source citation opens that exact email in Gmail in a new tab (`https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>`) scoped to the currently active Gmail profile.
-- **Instagram-Style Multi-Profile Switcher & Global Gmail / Telegram Workspace Toggle:** A global header `PlatformToggle` (`Gmail` | `Telegram`) paired with `ProfileSwitcher` (`backend/profiles/gmail/token_*.json`, `backend/profiles/telegram/tg_*.session` in `luna_profiles`) instantly isolates Overview, Inbox, Cleanup/Approvals, Telegram Control, Audit Log, and Ask LUNA Chat to the active platform and profile.
-- **Smart Telegram Categorization & Multi-Select Bulk Leave:** `TelegramControl` classifies all contacts, groups, channels, and bots via `classify_telegram_entity()` (`Movies & Media`, `Bots`, `Shopping Deals`, `Facts & Learning`, `Trading / Spam`, `Auto-Added / Unnecessary`, `Contacts / Other`), surfaces `Select All Unnecessary`, and leaves selected dialogs safely via `POST /api/telegram/bulk-leave` (`0.35s` rate-limit pacing + `TG_BULK_LEAVE` audit entry).
+- **Typography & Design System:** Uses `Plus Jakarta Sans` (`500–800`) for UI and `JetBrains Mono` (`tabular-nums`) for counts, badges, IDs, timestamps, and `.kbd` shortcut hints.
+- **Dark Mode (OLED Black + Purple):** Pure `#000000` canvas, `#0A0A0A`–`#171323` surface separation with subtle inset rim highlights, high-contrast `#F5F3FF` / `#C4BDD4` typography, and `#8B5CF6` / `#A78BFA` violet accents.
+- **Light Mode (Minimal Neutral + Blue):** Soft neutral `#F2F2F2` canvas with crisp `#FFFFFF` cards, `#111111` typography, `#0F0F0F` primary actions, and `#2563EB` blue highlights.
+- **Circular Spreading Paint Reveal:** Theme switching captures the toggle button center coordinates and animates a `750ms` `cubic-bezier(0.22, 1, 0.36, 1)` circular `clip-path` via the View Transitions API (`document.startViewTransition`) with a Web Animations API overlay fallback and full `prefers-reduced-motion` support (`MotionConfig reducedMotion="user"`).
+- **Responsive Navigation & Command Palette:** `< 768px` uses a slide-over drawer with focus trap and Back-button support (no bottom tab bar), `768–1023px` uses a collapsed icon rail, and `>= 1024px` renders the full sidebar with live `/health` pulse status, platform-scoped counts, and `Ctrl+K` / `⌘K` Command Palette (`J`/`K`/`Enter` in lists).
+- **Optimistic 5s Undo & Safety Guards:** Destructive or cleanup mutations open a bottom-center 5-second Undo toast (with explicit confirmation dialogs before Telegram Leave or profile removal, background cancellation if the app leaves foreground, and per-item rollback on partial failure).
+- **Dual-AI Chat Drawer:** A global bottom-right launcher (or Command Palette action) opens a half-page drawer on desktop / full-screen sheet on mobile (`ChatDrawer`) backed by `POST /api/chat/ask` with grounded citations and automatic failover between **Google Gemini** and **Groq (`openai/gpt-oss-120b`)**.
+- **Direct Gmail Deep-Links:** Gmail cards, detail sheets, and `ChatDrawer` citations open directly in the active profile's Gmail inbox (`https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>`).
+- **Multi-Profile Isolation & Global Workspace Toggle:** `PlatformToggle` (`Gmail` | `Telegram`) paired with `ProfileSwitcher` (`backend/profiles/gmail/token_*.json`, `backend/profiles/telegram/tg_*.session` in `luna_profiles`) and `LunaDataContext` SWR cache isolates stats, scan progress (`scan_jobs.account_key`), inbox pagination, Telegram Control Center, approvals, audit logs, and chat per platform and profile.
+- **Smart Telegram Categorization & Multi-Select Bulk Leave:** `TelegramControl` classifies contacts, groups, channels, and bots (`Movies & Media`, `Bots`, `Shopping Deals`, `Facts & Learning`, `Trading / Spam`, `Auto-Added / Unnecessary`, `Contacts / Other`), exposes a `Messages` tab for triaged Telegram history, and confirms + queues `POST /api/telegram/bulk-leave` (`0.35s` rate-limit pacing) with partial failure restoration.
 
 ### Profile & Core API Endpoints
 
 - `GET /api/profiles`, `POST /api/profiles/activate`, `POST /api/profiles/gmail/add`, `DELETE /api/profiles/{platform}/{account_key}`
-- `GET /api/stats?platform=...&account_key=...` — category counts and cleanup metrics isolated to active platform + profile
-- `GET /api/telegram/entities` & `POST /api/telegram/bulk-leave` — smart Telegram entity classification and rate-limited bulk dialog exit
+- `GET /api/stats?platform=...&account_key=...` — category counts, cleanup metrics, and profile-scoped `scan_jobs` status
+- `GET /api/telegram/entities?limit=300&account_key=...` & `POST /api/telegram/bulk-leave` — smart Telegram entity classification and rate-limited bulk dialog exit
 - `POST /api/chat/ask` — grounded Dual-AI Q&A scoped by `platform`, `account_key` / `account_keys`
-- `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `POST /api/triage/telegram`, `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide`
+- `POST /api/triage/gmail`, `POST /api/scan/gmail/historical`, `GET /api/scan/status`, `POST /api/triage/telegram` (all accept optional `account_key`, returning `404` for unknown keys)
+- `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide`
 - **Mobile PWA:** Configured via `frontend/public/manifest.json` (`display: "standalone"`). Open LUNA in Chrome/Edge or iOS Safari and choose **Add to Home Screen / Install App**.
 
 ---

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { apiRequest } from "../lib/api.js";
@@ -28,6 +29,7 @@ const ProfileContext = createContext({
   switchProfile: async () => {},
   addGmailProfile: async () => {},
   removeProfile: async () => {},
+  registerBeforeSwitch: () => () => {},
 });
 
 function readStorage(key) {
@@ -61,6 +63,20 @@ export function ProfileProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState("");
+  const beforeSwitchHandlers = useRef(new Set());
+
+  const registerBeforeSwitch = useCallback((fn) => {
+    beforeSwitchHandlers.current.add(fn);
+    return () => {
+      beforeSwitchHandlers.current.delete(fn);
+    };
+  }, []);
+
+  const runBeforeSwitch = useCallback(async () => {
+    for (const handler of Array.from(beforeSwitchHandlers.current)) {
+      await handler();
+    }
+  }, []);
 
   const setActivePlatform = useCallback((platform) => {
     const next = platform === "telegram" ? "telegram" : "gmail";
@@ -115,57 +131,134 @@ export function ProfileProvider({ children }) {
       setSwitching(true);
       setError("");
       try {
-        await apiRequest("/api/profiles/activate", {
+        // Flush any delayed Undo-window mutations before changing active profile.
+        await runBeforeSwitch();
+        const activated = await apiRequest("/api/profiles/activate", {
           method: "POST",
           body: JSON.stringify({ platform, account_key: accountKey }),
         });
-        writeStorage(
-          platform === "gmail" ? STORAGE_GMAIL_KEY : STORAGE_TELEGRAM_KEY,
-          accountKey
-        );
-        const data = await apiRequest("/api/profiles");
-        applyProfileState(data);
+
+        if (platform === "gmail") {
+          setGmailProfiles((prev) =>
+            prev.map((p) =>
+              p.account_key === accountKey
+                ? { ...p, ...activated, is_active: true }
+                : { ...p, is_active: false }
+            )
+          );
+          setActiveGmail(activated);
+          writeStorage(STORAGE_GMAIL_KEY, activated?.account_key || accountKey);
+        } else {
+          setTelegramProfiles((prev) =>
+            prev.map((p) =>
+              p.account_key === accountKey
+                ? { ...p, ...activated, is_active: true }
+                : { ...p, is_active: false }
+            )
+          );
+          setActiveTelegram(activated);
+          writeStorage(STORAGE_TELEGRAM_KEY, activated?.account_key || accountKey);
+        }
       } catch (err) {
         setError(err.message || "Failed to switch profile.");
+        throw err;
       } finally {
         setSwitching(false);
       }
     },
-    [applyProfileState]
+    [runBeforeSwitch]
   );
 
   const addGmailProfile = useCallback(async () => {
     setSwitching(true);
     setError("");
     try {
-      await apiRequest("/api/profiles/gmail/add", { method: "POST" });
-      const data = await apiRequest("/api/profiles");
-      applyProfileState(data);
+      await runBeforeSwitch();
+      const res = await apiRequest("/api/profiles/gmail/add", {
+        method: "POST",
+      });
+      const newProfile = res?.profile || (res?.email ? {
+        platform: "gmail",
+        account_key: res.email,
+        display_name: res.email,
+        is_active: true,
+      } : null);
+
+      if (newProfile) {
+        setGmailProfiles((prev) => {
+          const exists = prev.some((p) => p.account_key === newProfile.account_key);
+          const updated = prev.map((p) =>
+            p.account_key === newProfile.account_key
+              ? { ...p, ...newProfile, is_active: true }
+              : { ...p, is_active: false }
+          );
+          return exists ? updated : [...updated, { ...newProfile, is_active: true }];
+        });
+        setActiveGmail({ ...newProfile, is_active: true });
+        writeStorage(STORAGE_GMAIL_KEY, newProfile.account_key);
+      } else {
+        await refreshProfiles();
+      }
     } catch (err) {
       setError(err.message || "Failed to add Gmail profile.");
+      throw err;
     } finally {
       setSwitching(false);
     }
-  }, [applyProfileState]);
+  }, [refreshProfiles, runBeforeSwitch]);
 
   const removeProfile = useCallback(
     async (platform, accountKey) => {
       setSwitching(true);
       setError("");
       try {
+        await runBeforeSwitch();
         await apiRequest(
           `/api/profiles/${platform}/${encodeURIComponent(accountKey)}`,
           { method: "DELETE" }
         );
-        const data = await apiRequest("/api/profiles");
-        applyProfileState(data);
+
+        if (platform === "gmail") {
+          setGmailProfiles((prev) => {
+            const remaining = prev.filter((p) => p.account_key !== accountKey);
+            const wasActive = activeGmail?.account_key === accountKey;
+            const nextActive = wasActive
+              ? remaining[0]
+                ? { ...remaining[0], is_active: true }
+                : null
+              : activeGmail;
+            const normalized = wasActive && nextActive
+              ? remaining.map((p, idx) => ({ ...p, is_active: idx === 0 }))
+              : remaining;
+            setActiveGmail(nextActive);
+            writeStorage(STORAGE_GMAIL_KEY, nextActive?.account_key || "");
+            return normalized;
+          });
+        } else {
+          setTelegramProfiles((prev) => {
+            const remaining = prev.filter((p) => p.account_key !== accountKey);
+            const wasActive = activeTelegram?.account_key === accountKey;
+            const nextActive = wasActive
+              ? remaining[0]
+                ? { ...remaining[0], is_active: true }
+                : null
+              : activeTelegram;
+            const normalized = wasActive && nextActive
+              ? remaining.map((p, idx) => ({ ...p, is_active: idx === 0 }))
+              : remaining;
+            setActiveTelegram(nextActive);
+            writeStorage(STORAGE_TELEGRAM_KEY, nextActive?.account_key || "");
+            return normalized;
+          });
+        }
       } catch (err) {
         setError(err.message || "Failed to remove profile.");
+        throw err;
       } finally {
         setSwitching(false);
       }
     },
-    [applyProfileState]
+    [activeGmail, activeTelegram, runBeforeSwitch]
   );
 
   const activeAccountKeys = useMemo(
@@ -197,6 +290,7 @@ export function ProfileProvider({ children }) {
         switchProfile,
         addGmailProfile,
         removeProfile,
+        registerBeforeSwitch,
       }}
     >
       {children}

@@ -6,15 +6,16 @@
 
 ## 1. Project Overview
 
-**LUNA (Liaison for Unified Notifications & Assistance)** is a single-user communication triage, archival safety, and conversational retrieval system spanning **Gmail** and **Telegram**.
+**LUNA (Liaison for Unified Notifications & Assistance)** is a multi-profile communication triage, archival safety, and conversational retrieval system spanning **Gmail** and **Telegram**.
 
 ### Core Purpose & Implemented Capabilities
-- **7-Category Hierarchical Triage:** Applies deterministic heuristics (`heuristics.py`) before invoking structured Gemini JSON classification (`classifier.py`) to sort emails and Telegram dialogs into 7 primary categories and granular subcategories.
-- **Checkpointed Historical Inbox Scanning:** Paginates through Gmail `INBOX` (`q="in:inbox"`) via `scan_jobs` checkpoints so interrupted scans resume automatically without duplicating `messages`.
+- **Multi-Profile Isolation:** Stores isolated Gmail OAuth tokens (`backend/profiles/gmail/`) and Telegram Telethon sessions (`backend/profiles/telegram/`) tracked in Supabase `luna_profiles`, scoping stats, `scan_jobs`, messages, approvals, audit logs, and chat per `(platform, account_key)`.
+- **7-Category Hierarchical Triage:** Applies deterministic heuristics (`heuristics.py`) before invoking structured Gemini JSON classification (`classifier.py`) to sort emails and Telegram dialogs into 7 primary categories and granular subcategories, with batched `.in_()` duplicate checks.
+- **Checkpointed Historical Inbox Scanning:** Paginates through Gmail `INBOX` (`q="in:inbox"`) via `scan_jobs` checkpoints scoped by `account_key` so interrupted scans resume per profile without touching legacy rows.
 - **Non-Destructive 90-Day Commercial Cleanup:** Flags high-confidence promotional emails (`PENDING_REVIEW`) and steps through Day 30, 60, 85, and 90 stages before moving unapproved items to **Gmail Trash** (`messages().trash()`)—never calling permanent `messages().delete()`.
-- **Two-Step Telegram Group Safety:** Stages commercial/suspicious Telegram dialogs in `approval_queue` (`status="PENDING"`) and executes `client.delete_dialog()` only upon explicit user approval.
-- **Dual-AI Grounded Chat Drawer:** Answers natural-language questions over Supabase `messages` using Gemini or Groq (`openai/gpt-oss-120b`) with automatic provider failover and source citations.
-- **Direct Gmail Deep-Links & Account Switching:** Links Gmail cards and chat citations directly to `https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>` and allows OAuth account switching from Settings.
+- **Smart Telegram Control & Two-Step Safety:** Classifies Telegram entities (`BOTS`, `TRADING_SPAM`, `MOVIES_MEDIA`, `SHOPPING_DEALS`, `FACTS_LEARNING`, `AUTO_ADDED_UNNECESSARY`, `PERSONAL_OTHER`), confirms + delays `Leave` via a 5-second Undo window before `client.delete_dialog()`, and stages unread triage proposals in `approval_queue`.
+- **Dual-AI Grounded Chat Drawer:** Answers natural-language questions over profile-scoped Supabase `messages` using Gemini or Groq (`openai/gpt-oss-120b`) with automatic provider failover and source citations.
+- **Direct Gmail Deep-Links:** Links Gmail cards and chat citations directly to `https://mail.google.com/mail/u/?authuser=<email>#all/<external_id>` scoped to the active Gmail profile.
 
 ### Technology Stack
 
@@ -71,51 +72,70 @@ E:\LUNA\
 │   ├── .env                            # Local runtime secrets (not committed)
 │   ├── .env.example                    # Backend environment template
 │   ├── credentials.json                # Google OAuth client secrets (gitignored)
-│   ├── token.json                      # Active Gmail OAuth token (gitignored)
-│   ├── luna_telegram.session           # Telethon SQLite session file (gitignored)
+│   ├── profiles/                       # Isolated per-account token_*.json & tg_*.session files (gitignored)
+│   ├── migrations/
+│   │   └── 001_add_account_key_to_scan_jobs.sql # Adds scan_jobs.account_key + composite index
+│   ├── tests/
+│   │   └── test_account_isolation.py   # Mocked pytest suite for account isolation, 404s, and .in_() batching
 │   ├── requirements.txt                # Pinned Python dependencies + groq
 │   └── app/
-│       ├── config.py                   # Loads .env via python-dotenv and exports config constants
-│       ├── main.py                     # FastAPI app, lifespan hook, CORS, Pydantic models, 17 HTTP endpoints
+│       ├── config.py                   # Loads .env config constants + CORS_ORIGINS + LUNA_API_SECRET
+│       ├── main.py                     # FastAPI app (v0.6.0), lifespan hook, CORS, X-LUNA-API-KEY middleware, 19 HTTP routes
 │       ├── scheduler.py                # AsyncIOScheduler singleton + 4 background jobs
 │       ├── agent/
 │       │   ├── heuristics.py           # Deterministic zero-token pre-filter rules
 │       │   ├── classifier.py           # TriageDecision schema + Gemini structured classifier + retries
 │       │   ├── ai_router.py            # Gemini + Groq chat router with automatic failover
-│       │   └── chat_assistant.py       # Supabase message retrieval + grounded Ask LUNA Q&A
+│       │   └── chat_assistant.py       # Profile-scoped Supabase message retrieval + grounded Ask LUNA Q&A
 │       ├── connectors/
-│       │   ├── gmail_client.py         # Gmail OAuth, nested labels, triage, historical scan, trash/restore, stats
-│       │   └── telegram_client.py      # Telethon dialog triage, approval_queue execution, CLI login
+│       │   ├── profile_manager.py      # Profile CRUD, exact resolve_profile(), and luna_settings sync
+│       │   ├── gmail_client.py         # Gmail OAuth, nested labels, triage, account-scoped scan_jobs, trash/restore, stats
+│       │   └── telegram_client.py      # Telethon dialog triage, smart entity classifier, bulk leave, CLI login
 │       └── db/
-│           └── supabase_client.py      # Supabase client initialization + check_db_connection()
+│           └── supabase_client.py      # Supabase client initialization, check_db_connection(), get_existing_external_ids()
 └── frontend/
     ├── .env / .env.example             # Frontend VITE_* configuration
-    ├── index.html                      # PWA meta tags, Google Fonts, pre-React data-theme script
+    ├── index.html                      # PWA meta tags, Plus Jakarta Sans & JetBrains Mono fonts, pre-React data-theme script
     ├── package.json                    # React 19, Vite, Tailwind v4, Motion, Lucide, Router, Supabase
-    ├── vite.config.js                  # Vite plugins: react() + tailwindcss()
+    ├── vite.config.js                  # Vite plugins + Rollup manualChunks vendor splitting
     ├── public/
     │   ├── manifest.json               # Standalone PWA manifest
     │   └── icon.svg                    # App & PWA icon
     └── src/
         ├── main.jsx                    # Mounts <ThemeProvider><App /></ThemeProvider>
-        ├── App.jsx                     # BrowserRouter, collapsible sidebar, mobile nav, TopBar, ChatDrawer
-        ├── styles/index.css            # Dual-theme tokens, View Transitions CSS, borderless .neu-* & .text-highlight
-        ├── context/ThemeContext.jsx    # luna-theme persistence + circular clip-path View Transition
+        ├── App.jsx                     # MotionConfig, BrowserRouter, lazy routes, sticky header, Sidebar, CommandPalette, UndoToast
+        ├── styles/index.css            # Dual-theme tokens, View Transitions, responsive rules, borderless neumorphism & .luna-row
+        ├── context/
+        │   ├── ThemeContext.jsx        # luna-theme persistence + circular clip-path View Transition
+        │   ├── ProfileContext.jsx      # activePlatform, activeGmail/activeTelegram, pre-switch flush hook
+        │   └── LunaDataContext.jsx     # SWR cache per platform:account_key, serialized Telegram queue, 5s Undo manager
         ├── components/
+        │   ├── Sidebar.jsx             # Responsive sidebar (drawer <768px, rail 768-1023px, full >=1024px) with live counts
+        │   ├── PlatformToggle.jsx      # Gmail / Telegram segmented workspace toggle
+        │   ├── ProfileSwitcher.jsx     # Profile sheet/popover with /health pulse dot and delete confirmation
+        │   ├── CommandPalette.jsx      # Ctrl+K / Cmd+K fuzzy action palette
         │   ├── ThemeToggle.jsx         # Accessible Sun/Moon circular paint toggle button
-        │   ├── chat/ChatDrawer.jsx     # Global launcher + half-page slide-over Ask LUNA drawer
-        │   └── motion/TextReveal.jsx   # Unused Phase 1 masked text reveal component
+        │   ├── UndoToast.jsx           # Bottom-center 5s Undo countdown + notices
+        │   ├── ErrorBoundary.jsx       # Render error boundary with reload action
+        │   ├── chat/ChatDrawer.jsx     # Lazy global Ask LUNA sheet/drawer
+        │   └── ui/
+        │       ├── OverlayModal.jsx    # Focus trap, scroll lock, Escape & mobile Back-button hook
+        │       ├── ConfirmDialog.jsx   # Accessible confirmation modal/bottom sheet
+        │       ├── ActionSheet.jsx     # Mobile row actions bottom sheet
+        │       └── PageHeader.jsx      # Compact page header with profile pill, refresh age & primary action
         ├── lib/
-        │   ├── api.js                  # fetch() wrapper targeting VITE_API_URL
-        │   ├── categories.js           # 7-category metadata + formatShortDate()
+        │   ├── api.js                  # fetch() wrapper targeting VITE_API_URL + optional X-LUNA-API-KEY
+        │   ├── categories.js           # 7-category + 7-smart-group metadata, formatRelativeTime(), Telegram t.me URL helper
         │   ├── messageLinks.js         # Gmail /mail/u/?authuser= deep-link builder
-        │   └── supabase.js             # Frontend Supabase client (anon key)
+        │   ├── supabase.js             # Frontend Supabase client (anon key)
+        │   └── useListKeyboard.js      # J/K/Enter list keyboard navigation + clipboard helper
         └── pages/
-            ├── Overview.jsx            # Stats KPIs, category distribution, historical scan trigger & progress
-            ├── InboxExplorer.jsx       # Supabase messages feed, filters, search, detail drawer, Gmail links
-            ├── CleanupApprovals.jsx    # Commercial 90-day queue (single/bulk) + Telegram approval_queue
-            ├── AuditLog.jsx            # Realtime-subscribed audit_logs chronological ledger
-            └── Settings.jsx            # Connected accounts, cleanup policy, manual triggers, scheduler status
+            ├── Overview.jsx            # Platform-scoped KPIs, Gmail scan progress, Telegram setup/smart groups
+            ├── InboxExplorer.jsx       # Server-side ?category= & search pagination (50/page), Undo cleanup, detail sheet
+            ├── TelegramControl.jsx     # Smart entities (limit=300 cached), bulk leave confirm+Undo, triaged Messages tab
+            ├── CleanupApprovals.jsx    # Gmail 90-day commercial queue (50/page) + Telegram approval_queue actions
+            ├── AuditLog.jsx            # Profile-scoped audit_logs (50/page) + Realtime INSERT channel
+            └── Settings.jsx            # Active profiles summary, cleanup policy, manual triggers, scheduler status
 ```
 
 ---
@@ -142,28 +162,25 @@ E:\LUNA\
 
 ## 5. Frontend Flow
 
-### Routing & Navigation Shell (`App.jsx`)
-- **Desktop Sidebar:** Collapsible (`w-60` / `w-18`) left navigation using `NavLink` and a `motion.span` `layoutId="luna-active-nav"` active background indicator.
-- **Mobile Navigation:** Fixed 5-column bottom bar (`md:hidden`) for thumb navigation.
-- **Route Transitions:** `<AnimatePresence mode="wait">` wraps `<Routes>` keyed by `location.pathname`.
+### Routing & Navigation Shell (`App.jsx`, `Sidebar.jsx`, `CommandPalette.jsx`)
+- **Responsive Navigation:** `< 768px` renders `Sidebar` as a slide-over drawer with focus trap, scroll lock, `Escape`, and phone Back-button support (no bottom tab bar). `768–1023px` renders a collapsed icon rail (`72px`). `>= 1024px` renders the full sidebar (`264px`) with desktop collapse.
+- **Lazy Code Splitting:** All 6 pages and `ChatDrawer` load via `React.lazy()` + `<Suspense>`, with Rollup `manualChunks` splitting vendor libraries and zero page-level exit blocking (`AnimatePresence mode="wait"` is used only on sidebar menu swap).
+- **URL-Synced Filters & Keyboard Shortcuts:** Categories (`?category=`) and Telegram smart groups (`?group=`) live in URL query params; `Ctrl+K` / `⌘K` opens `CommandPalette`; `J`/`K`/`Enter` navigates lists when not typing or inside a modal.
 
 | Route | Component | Primary Data Sources | Key Actions |
 | --- | --- | --- | --- |
-| `/` | `Overview.jsx` | `GET /api/stats`, `GET /api/scan/status`, `GET /api/scheduler/status` | Refresh metrics, `POST /api/scan/gmail/historical?batch_size=25` |
-| `/inbox` | `InboxExplorer.jsx` | Supabase `messages` (latest 200), `GET /api/accounts/status` / `luna_settings` | Filter by 7 categories + platform + search, open slide-over detail drawer, open email in Gmail |
-| `/cleanup` | `CleanupApprovals.jsx` | Supabase `messages` (`category='COMMERCIAL'`), `approval_queue` (`status='PENDING'`), `luna_settings` | Single & bulk `POST /api/cleanup/decision`, `POST /api/cleanup/restore`, `POST /api/approvals/decide` |
-| `/audit` | `AuditLog.jsx` | Supabase `audit_logs` (latest 100) + Realtime `INSERT` channel `luna-audit-logs` | Live chronological audit inspection + manual reload |
-| `/settings` | `Settings.jsx` | `GET /api/scheduler/status`, `GET /api/accounts/status`, Supabase `luna_settings` | Save Gmail link email, Switch Gmail OAuth, Disconnect Telegram, save cleanup policy, run manual triggers |
+| `/` | `Overview.jsx` | `LunaDataContext` (`GET /api/stats`, `GET /api/scan/status?account_key=...`, `GET /api/telegram/entities`) | Refresh metrics, `POST /api/scan/gmail/historical?account_key=...`, Telegram dialog refresh or setup instructions |
+| `/inbox` | `InboxExplorer.jsx` | Supabase `messages` (server-side `?category=`, search, `range` 50/page) | `POST /api/triage/gmail?account_key=...`, 5s Undo `Keep` / `Trash` (max 3 concurrent), `Restore`, `?authuser=` deep-link, detail sheet |
+| `/telegram` | `TelegramControl.jsx` | `LunaDataContext` cached entities (`limit=300`), Supabase `messages` (`Messages` tab) | Filter smart groups (`?group=`), confirm + 5s Undo `POST /api/telegram/bulk-leave` with partial failure restoration, `POST /api/triage/telegram?account_key=...` |
+| `/cleanup` | `CleanupApprovals.jsx` | Supabase `messages` (`COMMERCIAL`, 50/page), `approval_queue` (`PENDING`, 50/page) | Single/bulk 5s Undo `APPROVE` / `REJECT` / `KEEP`, `Restore from Trash`, `EXIT_GROUP` confirm+Undo vs `ARCHIVE_CHAT`/`REVIEW_SUSPICIOUS` mark reviewed |
+| `/audit` | `AuditLog.jsx` | Supabase `audit_logs` (50/page) + Realtime `INSERT` channel | Profile-scoped audit inspection, `Triage` trigger, manual reload |
+| `/settings` | `Settings.jsx` | `GET /api/scheduler/status`, Supabase `luna_settings` | Save cleanup policy, run manual triggers (scoped by active `account_key`), inspect APScheduler jobs |
 
-### Global Chat Overlay (`ChatDrawer.jsx`)
-- Rendered outside `<Routes>` via `<ChatDrawer />` in `App.jsx` (no dedicated route or sidebar entry).
-- Launches a half-page right drawer (`w-full md:w-[50vw] max-w-[720px]`) with Platform pills (`All`, `Gmail`, `Telegram`), Provider toggle (`Auto`, `Gemini`, `Groq`), 4 quick-starter chips, and grounded message bubbles + clickable source cards.
-
-### Dual-Theme & Neumorphic Design System (`index.css`, `ThemeContext.jsx`, `ThemeToggle.jsx`)
-- **Dark Theme (`:root[data-theme="dark"]`):** OLED black `#000000` background, `#0A0A0A`/`#121212`/`#171323` surfaces, `#8B5CF6`/`#A78BFA` purple accents, `#F5F3FF`/`#C4BDD4`/`#9890AA` text.
-- **Light Theme (`:root[data-theme="light"]`):** `#F2F2F2` canvas, `#FFFFFF` cards, `#E8E8E8`/`#E0E0E0` secondary surfaces, `#0F0F0F` primary buttons, `#2563EB` blue accent, `#111111`/`#374151`/`#52525B` text.
-- **Spreading Paint Reveal:** `ThemeToggle` triggers `toggleTheme(event)`, capturing the button center `(x, y)` and computing `endRadius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))`. When `document.startViewTransition` is available (and `prefers-reduced-motion: reduce` is false), it updates React state inside `flushSync()` and animates `::view-transition-new(root)` `clipPath` over `750ms` (`cubic-bezier(0.22, 1, 0.36, 1)`). Unsupported browsers use a temporary full-screen overlay div animated via the Web Animations API. An `isTransitioning` ref prevents overlapping transitions.
-- **Borderless Neumorphism:** `.neu-card`, `.neu-inset`, `.neu-button`, `.neu-chip`, and `.neu-progress` set `border: none;` and rely on paired `--neu-shadow-light` / `--neu-shadow-dark` shadows. `.text-highlight` scales `1.04` on hover.
+### Dual-Theme & Design System (`index.html`, `styles/index.css`, `ThemeContext.jsx`)
+- **Typography:** Loads `Plus Jakarta Sans` (`500/600/700/800`, body weight `500`, headings `-0.025em`) and `JetBrains Mono` (`400/500/600`, `tabular-nums` for counts, badges, IDs, timestamps, `.kbd`).
+- **Dark Theme (`:root[data-theme="dark"]`):** OLED `#000000` canvas, `#0A0A0A`/`#121216`/`#171323` surface tones with faint inset rim highlights (`--neu-rim`), `#8B5CF6`/`#A78BFA` purple accents, `#F5F3FF`/`#C4BDD4`/`#9890AA` text.
+- **Light Theme (`:root[data-theme="light"]`):** `#F2F2F2` canvas, `#FFFFFF` cards, `#EAEAEA`/`#E1E4EA` secondary surfaces, `#0F0F0F` primary buttons, `#2563EB` blue accent, `#111111`/`#374151`/`#52525B` text.
+- **Spreading Paint Reveal & Motion Safety:** `ThemeToggle` triggers `toggleTheme(event)` (`750ms`, `cubic-bezier(0.22, 1, 0.36, 1)`) via `document.startViewTransition` or WAAPI fallback, respecting `prefers-reduced-motion` (`MotionConfig reducedMotion="user"`). Hover lift/scale is gated behind `@media (hover: hover) and (pointer: fine)` and dense `.luna-row` items transition background color only.
 
 ---
 
@@ -569,19 +586,15 @@ npm run dev
 
 | Feature | Status | Details & Gaps |
 | --- | --- | --- |
-| FastAPI health, stats & CORS shell | **Implemented** | Live `/health` & `/api/stats` (**NEEDS VERIFICATION** via live test run) |
-| 7-Category Heuristics + Gemini Classifier | **Implemented** | `heuristics.py` + `classifier.py` with `TriageDecision` schema |
-| Gmail Unread Triage & Historical Scanner | **Implemented** | `gmail_client.py` with `scan_jobs` checkpoints & nested labels |
-| 90-Day Commercial Cleanup & Restore | **Implemented** | UI + API + daily 09:00 cron (`auto_cleanup_enabled` gated) |
-| Telegram Userbot Connector & Approvals | **Partially Implemented** | `EXIT_GROUP` executes `delete_dialog()`; `ARCHIVE_CHAT` & `REVIEW_SUSPICIOUS` only mark `APPROVED` in DB without Telegram action; `active_telegram_handle` is cleared on disconnect but never populated on login/triage |
-| APScheduler Background Worker | **Implemented** | 4 jobs wired into FastAPI `lifespan` |
-| Dual-AI Router & Half-Page Chat Drawer | **Partially Implemented** | `chat_assistant.py` omits `external_id` in `sources`, so `ChatDrawer.jsx` makes a secondary Supabase query to hydrate Gmail links; `groq` version is unpinned in `requirements.txt` |
-| Dual-Theme OLED/Light + Circular Reveal + Neumorphism | **Implemented** | Verified in `index.css`, `ThemeContext.jsx`, `ThemeToggle.jsx` |
-| Live Gmail Account Switching & `?authuser=` Links | **Implemented** | `Settings.jsx` + `get_connected_gmail_profile()` syncs `luna_settings.active_gmail_email`; `run_local_server` requires local browser on backend host |
-| Realtime Audit Log Subscription | **Implemented** | Subscribes to `postgres_changes` on `audit_logs`; live delivery **NEEDS VERIFICATION** (depends on Supabase Realtime toggle) |
-| Due Reminder Delivery UI / Push | **Partially Implemented** | `check_reminders()` marks reminders `SENT` and logs `SENT_REMINDER` to `audit_logs`, but no dedicated reminder toast/push channel exists in frontend |
-| Google Cloud Pub/Sub Real-Time Gmail Push | **Planned / Missing** | Mentioned in `README.md`; not implemented in `backend/` |
-| Dead / Unused Components & Vars | **Incomplete / Leftover** | `TextReveal.jsx` unused; `config.py` `PORT` unused by Uvicorn; `VITE_GMAIL_ACCOUNT_INDEX` in `frontend/.env.example` unused by `messageLinks.js` |
+| FastAPI health, stats & CORS/API-key middleware | **Implemented** | `CORS_ORIGINS` + optional `X-LUNA-API-KEY` header; live `/health` & `/api/stats` (**NEEDS VERIFICATION** via live test run) |
+| 7-Category Heuristics + Gemini Classifier | **Implemented** | `heuristics.py` + `classifier.py` with `TriageDecision` schema & batched `.in_()` dedup |
+| Multi-Profile Gmail & Telegram Isolation | **Implemented** | `profile_manager.py`, `scan_jobs.account_key` SQL migration (`001_add_account_key_to_scan_jobs.sql`), `404` on unknown keys; `backend/tests/test_account_isolation.py` awaits `pytest` installation |
+| 90-Day Commercial Cleanup & Restore | **Implemented** | UI 5s Undo + concurrency-3 bulk runner + daily 09:00 cron; no backend undo endpoint after `KEEP`/`REJECT` commits or archive/unarchive endpoint |
+| Telegram Userbot Connector, Smart Control & Approvals | **Partially Implemented** | Smart entity classification + serialized `bulk-leave` (`0.35s` pacing) + confirm & 5s Undo; `ARCHIVE_CHAT` & `REVIEW_SUSPICIOUS` only mark reviewed in LUNA DB without Telegram API calls; no UI/API Telegram login or dialog rejoin |
+| APScheduler Background Worker | **Implemented** | 4 jobs wired into FastAPI `lifespan` (polls active profile per platform) |
+| Dual-AI Router & Half-Page/Full-Sheet Chat Drawer | **Implemented** | `chat_assistant.py` returns `external_id` in `sources` scoped by `account_key`/`account_keys`; `groq` version remains unpinned in `requirements.txt` |
+| Responsive Design System, Command Palette & Undo Safety | **Implemented** | `Plus Jakarta Sans` + `JetBrains Mono`, drawer/rail/sidebar, `Ctrl+K` palette, `J`/`K`/`Enter`, 50/page pagination, `ErrorBoundary`, visibility background Undo cancellation (live mobile touch **NEEDS VERIFICATION**) |
+| Due Reminder UI / Pub/Sub Real-Time Push | **Planned / Missing** | `check_reminders()` marks `SENT` in DB/Audit Log; no dedicated frontend reminder surface or Gmail Pub/Sub webhook handler |
 
 ---
 

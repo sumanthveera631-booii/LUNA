@@ -23,6 +23,7 @@ from app.connectors.gmail_client import (
 from app.connectors.profile_manager import (
     delete_profile,
     list_profiles,
+    resolve_profile,
     set_active_profile,
 )
 from app.connectors.telegram_client import (
@@ -112,6 +113,7 @@ class ActivateProfileRequest(BaseModel):
 
 class BulkLeaveRequest(BaseModel):
     dialog_ids: list[int]
+    account_key: str | None = None
 
 
 @app.get("/health")
@@ -168,31 +170,41 @@ def profiles_delete(
 
 
 @app.post("/api/triage/gmail")
-def trigger_gmail_triage(limit: int = 10):
-    """Classify unread Gmail messages for the active profile."""
+def trigger_gmail_triage(limit: int = 10, account_key: str | None = None):
+    """Classify unread Gmail messages for the requested or active profile."""
     try:
-        return triage_unread_emails(max_results=limit)
+        return triage_unread_emails(max_results=limit, account_key=account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/scan/gmail/historical")
-def trigger_historical_scan(batch_size: int = 25):
-    """Run or resume a paginated historical scan over the active Gmail INBOX."""
+def trigger_historical_scan(batch_size: int = 25, account_key: str | None = None):
+    """Run or resume a paginated historical scan over the requested or active Gmail INBOX."""
     try:
-        return run_historical_scan(batch_size=batch_size)
+        return run_historical_scan(batch_size=batch_size, account_key=account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/api/scan/status")
-def scan_status():
-    """Return the latest Gmail scan_jobs progress record."""
+def scan_status(account_key: str | None = None):
+    """Return the latest Gmail scan_jobs progress record for a specific or active profile."""
     try:
-        latest = get_latest_scan_status()
+        if account_key is not None:
+            profile = resolve_profile("gmail", account_key)
+            latest = get_latest_scan_status(account_key=profile["account_key"])
+        else:
+            latest = get_latest_scan_status()
         if latest is None:
             return {"status": "IDLE", "message": "No scan jobs found."}
         return latest
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -232,28 +244,41 @@ def stats(
 
 
 @app.get("/api/telegram/entities")
-async def telegram_entities(limit: int = 150):
-    """List Telegram dialogs classified by smart category for the active profile."""
+async def telegram_entities(limit: int = 150, account_key: str | None = None):
+    """List Telegram dialogs classified by smart category for the requested or active profile."""
     try:
-        return await list_telegram_entities(limit=limit)
+        return await list_telegram_entities(limit=limit, account_key=account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/telegram/bulk-leave")
-async def telegram_bulk_leave(payload: BulkLeaveRequest):
+async def telegram_bulk_leave(
+    payload: BulkLeaveRequest, account_key: str | None = None
+):
     """Leave/delete multiple Telegram dialogs with rate-limit pacing."""
     try:
-        return await bulk_leave_telegram_dialogs(payload.dialog_ids)
+        target_key = (
+            payload.account_key if payload.account_key is not None else account_key
+        )
+        return await bulk_leave_telegram_dialogs(
+            payload.dialog_ids, account_key=target_key
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/triage/telegram")
-async def trigger_telegram_triage(limit: int = 15):
-    """Fetch unread Telegram dialogs for the active profile and stage approvals."""
+async def trigger_telegram_triage(limit: int = 15, account_key: str | None = None):
+    """Fetch unread Telegram dialogs for the requested or active profile and stage approvals."""
     try:
-        return await triage_telegram_dialogs(limit=limit)
+        return await triage_telegram_dialogs(limit=limit, account_key=account_key)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
